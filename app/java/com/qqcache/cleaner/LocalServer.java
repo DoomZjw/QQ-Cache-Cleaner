@@ -1,0 +1,224 @@
+package com.qqcache.cleaner;
+
+import android.content.Context;
+import android.content.res.AssetManager;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+/** Localhost-only server: WebView assets + scan/delete/preview APIs. Requires the per-launch token cookie. */
+final class LocalServer {
+    private final Context ctx;
+    private final ServerSocket server;
+    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final String token;
+    private volatile boolean running = true;
+
+    LocalServer(Context ctx) throws Exception {
+        this.ctx = ctx.getApplicationContext();
+        this.server = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"));
+        byte[] t = new byte[16]; new SecureRandom().nextBytes(t);
+        StringBuilder sb = new StringBuilder();
+        for (byte b : t) sb.append(String.format("%02x", b & 0xff));
+        this.token = sb.toString();
+        Thread th = new Thread(this::acceptLoop, "qqcache-http"); th.setDaemon(true); th.start();
+    }
+
+    String url() { return "http://127.0.0.1:" + server.getLocalPort() + "/?t=" + token; }
+    void stop() { running = false; try { server.close(); } catch (Exception e) {} pool.shutdownNow(); }
+
+    private void acceptLoop() {
+        while (running) {
+            try {
+                Socket s = server.accept();
+                s.setSoTimeout(20000);
+                pool.execute(() -> handle(s));
+            } catch (Exception e) { if (!running) break; }
+        }
+    }
+
+    private static String mime(String name) {
+        String l = name.toLowerCase(Locale.US);
+        if (l.endsWith(".html")) return "text/html; charset=utf-8";
+        if (l.endsWith(".css")) return "text/css; charset=utf-8";
+        if (l.endsWith(".js")) return "application/javascript; charset=utf-8";
+        if (l.endsWith(".json")) return "application/json; charset=utf-8";
+        if (l.endsWith(".svg")) return "image/svg+xml";
+        return "application/octet-stream";
+    }
+
+    private static String sniffMime(byte[] b) {
+        if (b == null || b.length < 4) return "application/octet-stream";
+        int b0 = b[0] & 0xff, b1 = b[1] & 0xff, b2 = b[2] & 0xff, b3 = b[3] & 0xff;
+        if (b0 == 0xFF && b1 == 0xD8) return "image/jpeg";
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return "image/png";
+        if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46) return "image/gif";
+        if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 && b.length >= 12
+                && b[8] == (byte) 'W' && b[9] == (byte) 'E' && b[10] == (byte) 'B' && b[11] == (byte) 'P') return "image/webp";
+        if (b0 == 0x42 && b1 == 0x4D) return "image/bmp";
+        return "application/octet-stream";
+    }
+
+    private static void sendHeaders(OutputStream os, int code, String ctype, long contentLen, String extraHeaders) throws Exception {
+        String status = code == 200 ? "OK" : code == 204 ? "No Content" : code == 302 ? "Found" : code == 400 ? "Bad Request" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" : code == 413 ? "Payload Too Large" : code == 500 ? "Internal Server Error" : "OK";
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 ").append(code).append(' ').append(status).append("\r\n");
+        if (ctype != null) sb.append("Content-Type: ").append(ctype).append("\r\n");
+        if (contentLen >= 0) sb.append("Content-Length: ").append(contentLen).append("\r\n");
+        if (extraHeaders == null || !extraHeaders.contains("Cache-Control:")) sb.append("Cache-Control: no-store\r\n");
+        sb.append("Connection: close\r\n");
+        if (extraHeaders != null) sb.append(extraHeaders);
+        sb.append("\r\n");
+        os.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
+    }
+
+    private static void send(OutputStream os, int code, String ctype, byte[] body, String extraHeaders) throws Exception {
+        sendHeaders(os, code, ctype, body.length, extraHeaders);
+        if (body.length > 0) os.write(body);
+        os.flush();
+    }
+
+    private static void json(OutputStream os, int code, String s) throws Exception {
+        send(os, code, "application/json; charset=utf-8", s.getBytes(StandardCharsets.UTF_8), null);
+    }
+
+    private static String param(String query, String key) {
+        if (query == null) return "";
+        for (String kv : query.split("&")) {
+            int i = kv.indexOf('=');
+            String k = i >= 0 ? kv.substring(0, i) : kv;
+            if (!k.equals(key)) continue;
+            try { return URLDecoder.decode(i >= 0 ? kv.substring(i + 1) : "", "UTF-8"); } catch (Exception e) { return i >= 0 ? kv.substring(i + 1) : ""; }
+        }
+        return "";
+    }
+
+    private void handle(Socket sock) {
+        try (Socket s = sock; InputStream in = s.getInputStream(); OutputStream out = s.getOutputStream()) {
+            ByteArrayOutputStream head = new ByteArrayOutputStream();
+            int c; byte[] tail = new byte[4]; int tn = 0; boolean done = false;
+            while ((c = in.read()) >= 0) {
+                head.write(c);
+                tail[tn % 4] = (byte) c; tn++;
+                if (tn >= 4) {
+                    int i = (tn - 4) % 4;
+                    if (tail[i] == '\r' && tail[(i + 1) % 4] == '\n' && tail[(i + 2) % 4] == '\r' && tail[(i + 3) % 4] == '\n') { done = true; break; }
+                }
+                if (head.size() > 65536) return;
+            }
+            if (!done) return;
+            String hs = head.toString("ISO-8859-1");
+            String[] lines = hs.split("\r\n");
+            if (lines.length == 0) return;
+            String[] rl = lines[0].split(" ");
+            if (rl.length < 3) return;
+            String method = rl[0], target = rl[1];
+            Map<String, String> headers = new HashMap<String, String>();
+            for (int i = 1; i < lines.length; i++) {
+                int k = lines[i].indexOf(':'); if (k > 0) headers.put(lines[i].substring(0, k).trim().toLowerCase(Locale.US), lines[i].substring(k + 1).trim());
+            }
+            int clen = 0; try { clen = Integer.parseInt(headers.getOrDefault("content-length", "0")); } catch (Exception e) {}
+            if (clen > 4 * 1024 * 1024) { send(out, 413, "text/plain", "too large".getBytes(StandardCharsets.UTF_8), null); return; }
+            byte[] body = new byte[clen];
+            int rd = 0; while (rd < clen) { int n = in.read(body, rd, clen - rd); if (n <= 0) break; rd += n; }
+
+            String path = target, query = "";
+            int qi = target.indexOf('?');
+            if (qi >= 0) { path = target.substring(0, qi); query = target.substring(qi + 1); }
+            try { path = URLDecoder.decode(path, "UTF-8"); } catch (Exception ignored) {}
+
+            if ("/".equals(path) && query.contains("t=" + token)) {
+                send(out, 302, "text/plain", new byte[0], "Set-Cookie: vt=" + token + "; HttpOnly; Path=/; SameSite=Strict\r\nLocation: /\r\n");
+                return;
+            }
+            String cookie = headers.getOrDefault("cookie", "");
+            if (!cookie.contains("vt=" + token)) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
+
+            if ("/api/status".equals(path)) {
+                JSONObject o = new JSONObject();
+                o.put("running", CacheScanner.RUNNING.get());
+                o.put("phase", CacheScanner.phase == null ? "" : CacheScanner.phase);
+                o.put("error", CacheScanner.lastError == null ? JSONObject.NULL : CacheScanner.lastError);
+                o.put("log", new JSONArray(CacheScanner.LOG));
+                o.put("hasIndex", CacheScanner.loadIndex(ctx) != null);
+                JSONObject idx = CacheScanner.loadIndex(ctx);
+                o.put("scannedAt", idx == null ? 0 : idx.optLong("scannedAt", 0));
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/index".equals(path)) {
+                JSONObject idx = CacheScanner.loadIndex(ctx);
+                if (idx == null) json(out, 200, "{\"empty\":true}"); else json(out, 200, idx.toString());
+                return;
+            }
+            if ("/api/scan".equals(path)) {
+                JSONObject o = new JSONObject();
+                if (CacheScanner.RUNNING.get()) { o.put("started", false); o.put("error", "正在扫描中"); }
+                else { o.put("started", CacheScanner.start(ctx)); }
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/delete".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                    JSONArray ids = req.optJSONArray("ids");
+                    JSONObject r = CacheScanner.deleteFiles(ctx, ids);
+                    json(out, 200, r.toString());
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                    json(out, 200, o.toString());
+                }
+                return;
+            }
+            if ("/api/preview".equals(path)) {
+                try {
+                    String id = param(query, "id");
+                    JSONObject idx = CacheScanner.loadIndex(ctx);
+                    if (idx == null) { send(out, 404, "text/plain", "no index".getBytes(StandardCharsets.UTF_8), null); return; }
+                    JSONObject files = idx.optJSONObject("files");
+                    JSONObject item = files == null ? null : files.optJSONObject(id);
+                    if (item == null) { send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return; }
+                    String pid = item.optString("preview", id);
+                    JSONObject pf = files.optJSONObject(pid);
+                    if (pf == null) pf = item;
+                    String root = idx.optString("root", ""), p = pf.optString("path", "");
+                    if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
+                    byte[] bytes = CacheScanner.rootReadFile(p);
+                    send(out, 200, sniffMime(bytes), bytes, "Cache-Control: no-store\r\n");
+                } catch (Exception e) {
+                    String msg = e.getMessage() == null ? e.toString() : e.getMessage();
+                    send(out, 500, "text/plain", msg.getBytes(StandardCharsets.UTF_8), null);
+                }
+                return;
+            }
+
+            // static web assets
+            if ("/".equals(path)) path = "/index.html";
+            if (path.startsWith("/")) path = path.substring(1);
+            if (path.contains("..") || path.isEmpty()) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
+            try {
+                AssetManager am = ctx.getAssets();
+                InputStream as = am.open("web/" + path);
+                ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384]; int n;
+                while ((n = as.read(buf)) > 0) bo.write(buf, 0, n);
+                as.close();
+                send(out, 200, mime(path), bo.toByteArray(), null);
+            } catch (Exception e) {
+                send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null);
+            }
+        } catch (Exception ignored) {}
+    }
+}
