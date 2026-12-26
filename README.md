@@ -15,7 +15,7 @@
 
 ## 使用
 
-1. 在 [Releases](https://github.com/DoomZjw/QQ-Cache-Cleaner/releases) 下载安装 `群清.apk`。
+1. 在 [Releases](https://github.com/DoomZjw/QQ-Cache-Cleaner/releases) 下载安装 `qqcache-v1.0.0.apk`（群清）。
 2. 打开 App，授予 root 权限（SukiSU / KernelSU / Magisk）。首次会自动扫描；也可点右上角刷新重新扫描。
 3. 点进一个聊天，按月份或大小分组勾选（可整组全选），底部确认已选大小后点「删除所选」。
 
