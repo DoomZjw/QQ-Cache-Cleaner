@@ -1,9 +1,8 @@
 package com.qqcache.cleaner;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -17,12 +16,24 @@ import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Decrypts QQ NT SQLCipher 4 databases (custom 1024-byte header stripped) plus optional WAL.
- * Parameters verified against sqlcipher CLI on QQ 9.3.5 Android:
- *   page_size=4096, kdf_iter=4000, HMAC_SHA1, KDF PBKDF2_HMAC_SHA512, reserve=48, salt mask 0x3a.
+ * Streaming decryptor for QQ NT SQLCipher 4 databases (custom 1024-byte header stripped) plus optional WAL.
+ * Constant-memory (~16 KB) page-by-page decryption so multi-GB nt_msg.db never OOMs.
  */
 final class SqlCipherDecrypt {
     static final int HEADER = 1024, PAGE = 4096, IV = 16, HMAC = 20, RESERVE = 48;
+
+    static String readRand(File rawFile) throws Exception {
+        byte[] head = new byte[HEADER + 64];
+        int got = 0;
+        try (FileInputStream in = new FileInputStream(rawFile)) {
+            while (got < head.length) {
+                int n = in.read(head, got, head.length - got);
+                if (n <= 0) break;
+                got += n;
+            }
+        }
+        return readRand(got == head.length ? head : Arrays.copyOf(head, got));
+    }
 
     static String readRand(byte[] raw) {
         if (raw.length < HEADER + 64) return null;
@@ -40,7 +51,6 @@ final class SqlCipherDecrypt {
     }
 
     private static byte[] pbkdf2(byte[] pass, byte[] salt, int iter, int dkLen) throws Exception {
-        // Raw-byte PBKDF2-HMAC-SHA512 (PBEKeySpec would UTF-8 encode non-ASCII bytes).
         Mac mac = Mac.getInstance("HmacSHA512");
         mac.init(new SecretKeySpec(pass, "HmacSHA512"));
         int hLen = 64;
@@ -64,6 +74,9 @@ final class SqlCipherDecrypt {
 
     static final class Keys {
         byte[] enc, hmac, salt;
+        SecretKeySpec aesSpec;
+        Mac hmacSha1;
+        Cipher aesCipher;
     }
 
     static Keys deriveKeys(byte[] pass, byte[] salt) throws Exception {
@@ -72,107 +85,108 @@ final class SqlCipherDecrypt {
         byte[] ms = new byte[salt.length];
         for (int i = 0; i < salt.length; i++) ms[i] = (byte) (salt[i] ^ 0x3a);
         k.hmac = pbkdf2(k.enc, ms, 2, 32);
+        k.aesSpec = new SecretKeySpec(k.enc, "AES");
+        k.hmacSha1 = Mac.getInstance("HmacSHA1");
+        k.hmacSha1.init(new SecretKeySpec(k.hmac, "HmacSHA1"));
+        k.aesCipher = Cipher.getInstance("AES/CBC/NoPadding");
         return k;
     }
 
-    private static byte[] hmc(byte[] key, byte[] data) throws Exception {
-        Mac mac = Mac.getInstance("HmacSHA1");
-        mac.init(new SecretKeySpec(key, "HmacSHA1"));
-        return mac.doFinal(data);
-    }
+    private static final byte[] SQLITE_HDR = "SQLite format 3\0".getBytes(StandardCharsets.US_ASCII);
 
-    /** Decrypt one encrypted page (page number starting at 1). */
-    static byte[] decryptPage(byte[] raw, int pgno, Keys k) throws Exception {
-        if (raw.length != PAGE) throw new IllegalArgumentException("bad page length " + raw.length);
+    /** Decrypt one encrypted page into a reusable 4096-byte output buffer (page number starts at 1). */
+    static void decryptPage(byte[] raw, int pgno, Keys k, byte[] outPage, byte[] pgBuf) throws Exception {
         int off = (pgno == 1) ? 16 : 0;
         int size = PAGE - off - RESERVE;
-        byte[] ct = Arrays.copyOfRange(raw, off, off + size);
-        byte[] iv = Arrays.copyOfRange(raw, off + size, off + size + IV);
-        byte[] mac = Arrays.copyOfRange(raw, off + size + IV, off + size + IV + HMAC);
-        byte[] pg = {(byte) pgno, (byte) (pgno >> 8), (byte) (pgno >> 16), (byte) (pgno >> 24)};
-        byte[] md = new byte[ct.length + IV + 4];
-        System.arraycopy(ct, 0, md, 0, ct.length);
-        System.arraycopy(iv, 0, md, ct.length, IV);
-        System.arraycopy(pg, 0, md, ct.length + IV, 4);
-        if (!MessageDigest.isEqual(hmc(k.hmac, md), mac)) throw new SecurityException("HMAC mismatch page " + pgno);
-        Cipher c = Cipher.getInstance("AES/CBC/NoPadding");
-        c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(k.enc, "AES"), new IvParameterSpec(iv));
-        byte[] dec = c.doFinal(ct);
-        byte[] page = new byte[PAGE];
-        int outOff = (pgno == 1) ? 16 : 0;
-        if (pgno == 1) {
-            byte[] hdr = "SQLite format 3\0".getBytes(StandardCharsets.US_ASCII);
-            System.arraycopy(hdr, 0, page, 0, 16);
-        }
-        System.arraycopy(dec, 0, page, outOff, dec.length);
-        return page;
-    }
-
-    static byte[] readAll(File f) throws Exception {
-        try (FileInputStream in = new FileInputStream(f)) {
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            byte[] buf = new byte[1 << 20]; int n;
-            while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-            return bo.toByteArray();
-        }
+        pgBuf[0] = (byte) pgno; pgBuf[1] = (byte) (pgno >> 8);
+        pgBuf[2] = (byte) (pgno >> 16); pgBuf[3] = (byte) (pgno >> 24);
+        k.hmacSha1.reset();
+        k.hmacSha1.update(raw, off, size + IV);
+        k.hmacSha1.update(pgBuf, 0, 4);
+        byte[] calc = k.hmacSha1.doFinal();
+        int macOff = off + size + IV;
+        int diff = 0;
+        for (int i = 0; i < HMAC; i++) diff |= (calc[i] ^ raw[macOff + i]);
+        if (diff != 0) throw new SecurityException("HMAC mismatch page " + pgno);
+        k.aesCipher.init(Cipher.DECRYPT_MODE, k.aesSpec, new IvParameterSpec(raw, off + size, IV));
+        Arrays.fill(outPage, (byte) 0);
+        if (pgno == 1) System.arraycopy(SQLITE_HDR, 0, outPage, 0, 16);
+        k.aesCipher.doFinal(raw, off, size, outPage, off);
     }
 
     static void decrypt(File rawFile, File walFile, File outFile, byte[] pass) throws Exception {
-        byte[] raw = readAll(rawFile);
-        if (raw.length < HEADER + PAGE) throw new IllegalArgumentException("file too small");
-        byte[] db = Arrays.copyOfRange(raw, HEADER, raw.length);
-        byte[] salt = Arrays.copyOfRange(db, 0, 16);
-        Keys keys = deriveKeys(pass, salt);
-        int pages = db.length / PAGE;
-        byte[][] out = new byte[Math.max(pages, 64)][];
-        for (int i = 0; i < pages; i++) {
-            byte[] p = Arrays.copyOfRange(db, i * PAGE, (i + 1) * PAGE);
-            out[i] = decryptPage(p, i + 1, keys);
-        }
-        int nPages = pages;
-        if (walFile != null && walFile.exists() && walFile.length() >= 32) {
-            byte[] wal = readAll(walFile);
-            ByteBuffer wb = ByteBuffer.wrap(wal).order(ByteOrder.BIG_ENDIAN);
-            long magic = wb.getInt(0) & 0xffffffffL;
-            if (magic == 0x377f0682L || magic == 0x377f0683L) {
-                try {
-                    int pageSize = wb.getInt(8);
-                    int frameSize = 24 + pageSize;
-                    if (pageSize == PAGE) {
-                        int n = (wal.length - 32) / frameSize;
-                        int committed = nPages;
-                        int hs1 = wb.getInt(16), hs2 = wb.getInt(20);
-                        int frame = 0;
-                        while (frame < n) {
-                            int foff = 32 + frame * frameSize;
-                            int pgno = wb.getInt(foff);
-                            int dbSize = wb.getInt(foff + 4);
-                            int fs1 = wb.getInt(foff + 8), fs2 = wb.getInt(foff + 12);
-                            if (pgno <= 0) break;
-                            if (fs1 != hs1 || fs2 != hs2) break;
-                            byte[] pdata = Arrays.copyOfRange(wal, foff + 24, foff + 24 + PAGE);
-                            byte[] plain = decryptPage(pdata, pgno, keys);
-                            if (pgno > out.length) out = Arrays.copyOf(out, Math.max(pgno, out.length * 2));
-                            out[pgno - 1] = plain;
-                            if (dbSize > 0) committed = dbSize;
-                            frame++;
+        long rawLen = rawFile.length();
+        if (rawLen < HEADER + PAGE) throw new IllegalArgumentException("file too small");
+        long dbLen = rawLen - HEADER;
+        int pages = (int) (dbLen / PAGE);
+        byte[] pageIn = new byte[PAGE];
+        byte[] pageOut = new byte[PAGE];
+        byte[] pgBuf = new byte[4];
+
+        try (RandomAccessFile in = new RandomAccessFile(rawFile, "r");
+             RandomAccessFile out = new RandomAccessFile(outFile, "rw")) {
+            out.setLength(0);
+            in.seek(HEADER);
+            byte[] salt = new byte[16];
+            in.readFully(salt);
+            Keys keys = deriveKeys(pass, salt);
+
+            in.seek(HEADER);
+            for (int i = 0; i < pages; i++) {
+                in.readFully(pageIn);
+                decryptPage(pageIn, i + 1, keys, pageOut, pgBuf);
+                out.write(pageOut);
+            }
+
+            int nPages = pages;
+            if (walFile != null && walFile.exists() && walFile.length() >= 32) {
+                try (RandomAccessFile wal = new RandomAccessFile(walFile, "r")) {
+                    byte[] wh = new byte[32];
+                    wal.readFully(wh);
+                    ByteBuffer wb = ByteBuffer.wrap(wh).order(ByteOrder.BIG_ENDIAN);
+                    long magic = wb.getInt(0) & 0xffffffffL;
+                    if (magic == 0x377f0682L || magic == 0x377f0683L) {
+                        int pageSize = wb.getInt(8);
+                        if (pageSize == PAGE) {
+                            int hs1 = wb.getInt(16), hs2 = wb.getInt(20);
+                            long frameSize = 24L + pageSize;
+                            long totalFrames = (wal.length() - 32L) / frameSize;
+                            byte[] fh = new byte[24];
+                            ByteBuffer fb = ByteBuffer.wrap(fh).order(ByteOrder.BIG_ENDIAN);
+                            long lastCommitFrame = -1;
+                            int committedPages = nPages;
+                            for (long f = 0; f < totalFrames; f++) {
+                                wal.seek(32L + f * frameSize);
+                                wal.readFully(fh);
+                                int pgno = fb.getInt(0);
+                                int dbSize = fb.getInt(4);
+                                int fs1 = fb.getInt(8), fs2 = fb.getInt(12);
+                                if (pgno <= 0 || fs1 != hs1 || fs2 != hs2) break;
+                                if (dbSize > 0) { lastCommitFrame = f; committedPages = dbSize; }
+                            }
+                            if (lastCommitFrame >= 0) {
+                                for (long f = 0; f <= lastCommitFrame; f++) {
+                                    wal.seek(32L + f * frameSize);
+                                    wal.readFully(fh);
+                                    int pgno = fb.getInt(0);
+                                    wal.readFully(pageIn);
+                                    decryptPage(pageIn, pgno, keys, pageOut, pgBuf);
+                                    out.seek((long) (pgno - 1) * PAGE);
+                                    out.write(pageOut);
+                                }
+                                nPages = committedPages;
+                                out.setLength((long) nPages * PAGE);
+                            }
                         }
-                        nPages = committed;
                     }
                 } catch (Exception ignored) { /* fall back to base DB snapshot */ }
             }
-        }
-        try (FileOutputStream fo = new FileOutputStream(outFile)) {
-            byte[] header = new byte[PAGE];
-            if (nPages > 0 && out[0] != null) {
-                header = out[0].clone();
-                header[18] = 1; header[19] = 1; // rollback journal mode
-                fo.write(header);
-            }
-            for (int i = 1; i < nPages; i++) {
-                byte[] p = out[i];
-                if (p == null) p = new byte[PAGE];
-                fo.write(p);
+
+            if (nPages > 0) {
+                // Force rollback journal mode (1, 1) so SQLite opens plain DB cleanly without WAL
+                out.seek(18);
+                out.writeByte(1);
+                out.writeByte(1);
             }
         }
     }

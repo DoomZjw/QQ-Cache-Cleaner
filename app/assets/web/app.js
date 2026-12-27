@@ -375,11 +375,14 @@ function renderSmartCards() {
 function renderHome() {
   renderHero();
   renderSmartCards();
+  const hasIdx = !!state.index;
+  $('#chat-section-head').classList.toggle('hidden', !hasIdx);
+  $('#chat-toolbar').classList.toggle('hidden', !hasIdx);
   const sortObj = SORT_MODES.find((m) => m.key === state.sort) || SORT_MODES[0];
   $('#sort-btn').textContent = sortObj.label;
   $('#batch-btn').textContent = state.batchMode ? '完成批量' : '批量管理';
   $('#batch-btn').classList.toggle('active', state.batchMode);
-  if (!state.index) {
+  if (!hasIdx) {
     $('#chat-list').innerHTML = '';
     renderEmpty(); updateScanUI(); return;
   }
@@ -413,12 +416,10 @@ function chatRowHtml(c) {
 function renderEmpty() {
   const el = $('#empty-state');
   let show = false, html = '';
-  if (state.scanning) show = false;
+  if (state.scanning || (!state.index && state.scanError)) show = false;
   else if (!state.index) {
     show = true;
-    html = state.scanError
-      ? `<div class="empty-icon">${ICON_INBOX}</div><b>扫描失败</b><p>${esc(state.scanError)}</p><button class="btn filled" id="empty-scan-btn">重试扫描</button>`
-      : `<div class="empty-icon">${ICON_INBOX}</div><b>还没有扫描</b><p>扫描只读取 QQ 数据库与缓存目录，不会把图片或视频复制进 App。</p><button class="btn filled" id="empty-scan-btn">扫描 QQ 缓存</button>`;
+    html = `<div class="empty-icon">${ICON_INBOX}</div><b>还没有扫描</b><p>扫描只读取 QQ 数据库与缓存目录，不会把图片或视频复制进 App。</p><button class="btn filled" id="empty-scan-btn">扫描 QQ 缓存</button>`;
   } else if (filteredChats().length === 0) {
     show = true;
     html = `<div class="empty-icon">${ICON_SEARCH_EMPTY}</div><b>没有匹配的聊天</b><p>换个关键词，或切换上方的聊天类型。</p>`;

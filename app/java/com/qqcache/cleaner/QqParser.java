@@ -363,7 +363,10 @@ final class QqParser {
                         String[] info = new String[]{puin, puid, pnick, premark};
                         if (!puid.isEmpty()) profilesByUid.put(puid, info);
                         if (!puin.isEmpty()) profilesByUin.put(puin, info);
-                        if (uin.equals(puin) && !pnick.isEmpty()) profile.put("nickname", pnick);
+                        if ((uin.isEmpty() ? uid.equals(puid) : uin.equals(puin))) {
+                            if (uin.isEmpty() && !puin.isEmpty() && !"0".equals(puin)) { uin = puin; profile.put("uin", puin); }
+                            if (!pnick.isEmpty()) profile.put("nickname", pnick);
+                        }
                     }
                 } catch (Exception ignored) {
                 } finally { if (cp != null) try { cp.close(); } catch (Exception ignored) {} }
