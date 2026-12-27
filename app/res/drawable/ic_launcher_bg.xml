@@ -1,6 +1,14 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp" android:height="108dp"
-    android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#D9F2EA" android:pathData="M0,0h108v108h-108z" />
-    <path android:fillColor="#BFE8DD" android:pathData="M54,12a42,42 0 1,0 0,84a42,42 0 1,0 0,-84z" />
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Material You fresh mint-jade tonal background -->
+    <path
+        android:fillColor="#DFF6F0"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Soft concentric mint tonal ring (sibling to QQVault's amber icon) -->
+    <path
+        android:fillColor="#BEECE0"
+        android:pathData="M54,10a44,44 0 1,0 0,88a44,44 0 1,0 0,-88z" />
 </vector>

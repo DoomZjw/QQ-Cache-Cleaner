@@ -2,6 +2,8 @@ package com.qqcache.cleaner;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -15,6 +17,11 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 
 public final class MainActivity extends Activity {
+    private static final String PREFS = "qqcache_prefs";
+    private static final String LIGHT_BG = "#f4f8f6";
+    private static final String DARK_BG = "#101413";
+
+    private FrameLayout root;
     private WebView web;
     private LocalServer server;
 
@@ -31,13 +38,15 @@ public final class MainActivity extends Activity {
                 }
             }
         }
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(Color.parseColor("#f7f3f8"));
+        boolean initDark = readInitialDark();
+        int initColor = Color.parseColor(initDark ? DARK_BG : LIGHT_BG);
+        root = new FrameLayout(this);
+        root.setBackgroundColor(initColor);
         web = new WebView(this);
-        web.setBackgroundColor(Color.parseColor("#f7f3f8"));
+        web.setBackgroundColor(initColor);
         root.addView(web, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
-        applySystemBars(false);
+        applySystemBars(initDark);
         WebView.setWebContentsDebuggingEnabled(true);
         WebSettings ws = web.getSettings();
         ws.setJavaScriptEnabled(true);
@@ -66,16 +75,25 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean readInitialDark() {
+        try {
+            SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
+            if (sp.contains("dark")) return sp.getBoolean("dark", false);
+            int mode = getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+            return mode == Configuration.UI_MODE_NIGHT_YES;
+        } catch (Exception e) { return false; }
+    }
+
     private final class Bridge {
         @JavascriptInterface public void setSystemBars(final boolean dark) {
+            try { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("dark", dark).apply(); } catch (Exception ignored) {}
             runOnUiThread(() -> applySystemBars(dark));
         }
     }
 
     private void applySystemBars(boolean dark) {
         try {
-            String bg = dark ? "#141218" : "#f7f3f8";
-            int color = Color.parseColor(bg);
+            int color = Color.parseColor(dark ? DARK_BG : LIGHT_BG);
             android.view.Window w = getWindow();
             w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             w.setStatusBarColor(color);
@@ -85,6 +103,7 @@ public final class MainActivity extends Activity {
             if (!dark) flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
             else flags &= ~(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
             decor.setSystemUiVisibility(flags);
+            if (root != null) root.setBackgroundColor(color);
             if (web != null) web.setBackgroundColor(color);
         } catch (Exception ignored) {}
     }

@@ -4,52 +4,37 @@
 
 ## 仓库
 
-- `https://github.com/DoomZjw/QQ-Cache-Cleaner`（GitHub，默认分支 `main`，私有）。
-- 给定 GitHub 协作者/token，或公开仓库/镜像；AI 在本机可直接用 `<repo-dir>`。
+- `https://github.com/DoomZjw/QQ-Cache-Cleaner`（GitHub，默认分支 `main`）。
+- 本机目录：`<repo-dir>`。
 - 不提交：QQ 数据、密钥、`app/*.keystore`、`app/build/`、APK；`.gitignore` 已忽略。
 
 ## 架构
 
 - `app/java/com/qqcache/cleaner/`
-  - `CacheScanner.java`：root 只读复制/解密 QQ 数据库（复用 `SqlCipherDecrypt` + 最新 `QqParser` 支持群聊与私聊）；扫描 `chatraw/chatimg/chatthumb/shortvideo`；按聊天/月份/大小生成索引 `files/cache-scan/index.json`；预览和删除（删除前校验路径在索引根目录下）。
-  - `QqParser.java` / `ProtoReader.java` / `SqlCipherDecrypt.java` / `CacheName.java`：来自群藏最新实现的解析工具（已改包名）。
-  - `LocalServer.java`：本地 HTTP + token cookie；`/api/status`、`/api/index`、`/api/scan`、`/api/delete`、`/api/preview`；静态资源。
-  - `MainActivity.java`：WebView、本地服务、深色状态栏桥、返回键钩子；隐藏测试根只接受 `/data/local/tmp/qqcache-test...`。
-- `app/assets/web/`：无框架前端。`index.html`、`style.css`、`app.js`（状态、扫描轮询、聊天/分组渲染、全选、预览灯箱、删除确认）。
-- 扫描索引不存媒体副本，只存路径/大小/时间/引用关系；预览通过 root `cat` 直接读取缓存（不落盘）。
+  - `CacheScanner.java`：root 只读复制/解密 QQ 数据库（多账号按 `nt_msg.db` / `-wal` mtime 选活跃账号，支持指定 `uin` 切换；扫描结束 `finally` 立即清理明文临时库）；扫描 `chatraw/chatimg/chatthumb/shortvideo`（兼容 `/data/media/0` 与 `/sdcard` 回退）；预览使用并发信号量（上限 4）+ 内存 LRU 缓存（上限 18 MB，不落盘）；删除后原地 `pruneIndex` 更新索引并修复预览指针。
+  - `QqParser.java` / `ProtoReader.java` / `SqlCipherDecrypt.java` / `CacheName.java`：同步群藏 v1.2.2 的多层嵌套 `40900` 转发递归、旧版转发 `m_resid`/唯一摘要解析、收藏表情 `ct=11` MD5 与多表（群聊/私聊/临时会话/讨论组/我的电脑 dataline）解析。
+  - `LocalServer.java`：本地 HTTP + token cookie；`/api/status`、`/api/index`、`/api/scan`（支持 `{"uin":"..."}`）、`/api/delete`（返回更新后的 `index`）、`/api/preview`（支持 `&full=1` 清晰图 + 私有缓存头）、`/api/video`（按需流式读取 MP4）。
+  - `MainActivity.java`：WebView、本地服务、深色模式 `SharedPreferences` 持久化（冷启动无白屏）、状态栏着色桥、返回键钩子；隐藏测试根仅接受 `/data/local/tmp/qqcache-test...`。
+- `app/assets/web/`：无框架前端（`index.html`、`style.css`、`app.js`）。清新青绿 Material You 色系，支持首页快捷专清（大文件/全部视频/高清原图/90 天前旧缓存）、排序、批量管理聊天、宫格/列表双视图、画质筛选、确认弹窗「跳过共享文件」与支持滑动/双指缩放/双击放大/视频按需播放的全屏灯箱。
 
-## 构建 / 安装（本机）
+## 构建 / 发布（本机）
 
 ```bash
 cd <repo-dir>
 ANDROID_SDK=/opt/android-sdk bash app/build.sh
 # 产物 app/build/qqcache.apk（签名 keystore 在 app/qqcache.keystore，不入库）
 cp app/build/qqcache.apk <output-dir>/群清.apk
+cp app/build/qqcache.apk <output-dir>/qqcache.apk
 ```
 
-真机安装需 root 的 Shizuku/ADB shell（安装测试用 `mcp__phone__android_shell`）：
-
-```sh
-cp <output-dir>/群清.apk /data/local/tmp/qqcache_new.apk
-chmod 644 /data/local/tmp/qqcache_new.apk
-pm install -r /data/local/tmp/qqcache_new.apk
-am start -n com.qqcache.cleaner/.MainActivity
-```
-
-- 测试删除不要碰真实 QQ 缓存：先创建 `/data/local/tmp/qqcache-test/chatpic/...` 与 `shortvideo/...` 假文件（不同 mtime/大小/一张真实 png），用 `am start -n com.qqcache.cleaner/.MainActivity --es cacheRoot /data/local/tmp/qqcache-test` 启动；扫描后这些文件会进入「未归属」，可完整测试预览/选择/删除/重扫。测试完删除该目录。
-- 预览/删除需要 App 获得 root 授权（SukiSU 弹窗）；当前测试环境的 `android_shell` 走 Shizuku，若停止需先恢复。
-- 分类测试可用临时 JVM 桩（Context/Process/Cursor/SQLiteDatabase + org.json jar），已测 `CacheScanner.parseInventory/buildIndex`。
+- GitHub Release 命名规范（与群藏对齐）：
+  - Tag：`vX.Y.Z`
+  - Title：`群清 vX.Y.Z`
+  - APK 附件名：`QQCache-vX.Y.Z.apk`
+  - 更新日志使用 `## 更新内容` + 条目列表 + 签名覆盖安装提示。
 
 ## 交互/实现约定
 
-- 首页：顶部扫描按钮/刷新、总览卡（总大小、类型条、账号 chip）、聊天类型 chips、搜索框。
-- 详情：聊天卡（文件数/占用/共享数）、按月/按大小分段、分组全选 + 三态复选框、每项勾选、缩略图预览、底部已选统计与删除。
-- 后端文件 id（`f1...`）只在一次扫描内有效；任何删除/重扫后前端会清空选择并刷新。
-- 返回键通过 `window.qqcacheBack()`：预览 → 对话框 → 详情 → 退出。
-- 深色模式存 localStorage，通过 `QQCacheBridge.setSystemBars(dark)` 同步状态栏颜色。
-
-## 待改进
-
-- 真机验证结果见 `docs/TESTING.md`（真实只读扫描 + 隐藏测试根完整删除流程已通过）。
-- 自动更新/后台扫描未做；未做缓存移动回收站；未适配频道/收藏/QQ空间缓存。
-- 视频缓存仅以封面预览，不内嵌播放（避免把大文件读入内存）。
+- 返回键通过 `window.qqcacheBack()`：预览 → 对话框 → 详情 → 首页批量模式 → 退出。
+- 删除成功后优先使用响应里的 `index` 原地刷新（保留当前视图与展开状态），不再每次强制全库重扫；右上角刷新随时可触发全量重扫。
+- 测试删除不要碰真实 QQ 缓存：可使用隐藏测试根 `am start -n com.qqcache.cleaner/.MainActivity --es cacheRoot /data/local/tmp/qqcache-test`。

@@ -1,24 +1,20 @@
 # 测试与验证记录
 
-环境：Android 16 (SDK 36) / QQ 9.3.5 / SukiSU root；测试账号 <test-uin>，群 <test-group-id>。
+环境：Android 16 (SDK 36) / QQ 9.3.5 / SukiSU root；本机 JDK 17 + Android SDK build-tools 36.0.0 + android-29。
 
-## 已通过
+## v1.1.0 验证记录
 
-- 构建：`ANDROID_SDK=/opt/android-sdk bash app/build.sh` 成功；`node --check app/assets/web/app.js` 通过。
-- JVM 分类测试：构造群聊（原图/压缩图/缩略图 + 视频 + 视频封面）、私聊（压缩图）和 1 个未引用文件的库存；验证群聊分到 5 个文件、私聊 1 个、未归属 1 个；原图预览指向缩略图、视频预览指向封面、未归属图片预览自身；md5 正确写入；`SCAN_CLASSIFY_PASS`。后续真机发现并修复了“带符号 CRC64 缓存名 + 3 位十六进制分桶目录”与前端文件 id 问题（见下）。
-- 真机真实扫描（QQ 9.3.5 / Android 16，只读）：共 5269 个缓存 / 1.79 GB，约 0.5–0.7 秒；测试群 2699 个 / 1.33 GB、测试私聊 77 个 / 57.1 MB、未归属 2495 个 / 414 MB；其中 2 个文件被多个聊天共享。分类与聊天名称/私聊号正确。
-- 真机界面：首页总览/类型比例/聊天列表；测试群详情按月份显示（2026年12月 322 项 251 MB 等）；切到按大小（20 MB 以上 4 项 91.7 MB、5–20 MB 31 项 352 MB）；分组全选（4 项 91.7 MB）；切换月份后选择保留（已选 4 项 91.7 MB）；点击缩略图打开预览（1/2699，含文件信息）；深色模式。
-- 隐藏测试根 `/data/local/tmp/qqcache-test`（`--es cacheRoot`）完整流程：6 个假缓存（原图 25 MB、压缩图 2.2 MB、缩略图 488 KB、50 KB、视频 25 MB、视频封面 488 KB；mtime 跨 2025-01、2026-10/11/12）；按月份与按大小分组正确；选「20 MB 以上」组（2 项 50.0 MB）→ 删除确认 → 永久删除 → 自动重扫 → 详情更新为 4 项 3.1 MB，toast「已删除 2 项，释放 50.0 MB」，`find` 确认仅删除所选两个文件。
-- 真实 QQ 缓存未做删除测试，只读扫描与预览；删除逻辑仅在测试根上验证，路径白名单校验在 `CacheScanner.deleteFiles`。
+- **构建与静态检查**：
+  - `node --check app/assets/web/app.js` 通过。
+  - 静态检查校验 `app.js` 引用的全部 64 个 DOM ID 均在 `index.html`/动态模板中存在，CSS 花括号匹配通过（`STATIC_WEB_CHECK_PASS`）。
+  - `ANDROID_SDK=/opt/android-sdk bash app/build.sh` 编译打包签名成功，产物 `app/build/qqcache.apk`（~74.7 KB，`versionCode=2`，`versionName=1.1.0`）。
+- **JVM 单元测试（`JVM_UNIT_TESTS_PASS`）**：
+  - 多账号识别：构造新旧两个账号的 `nt_msg.db` / `nt_msg.db-wal`，验证 `CacheScanner.findAllIdentities` 按最近修改时间自动选中活跃账号，且 `selectIdentity` 支持显式切换。
+  - 缓存归属与元数据：构造群聊（含嵌套合并转发内嵌图片与小写 MD5 收藏表情、原图/压缩图/缩略图、视频与封面）、私聊共享图片与未归属文件，验证 7 个缓存均按规则归类，`origName` 元数据保留，列表预览指向 `thumb`、灯箱 `fullPreview` 指向 `img`。
+  - 原地删除更新（`CacheScanner.pruneIndex`）：删除 `thumb`、`img` 与未归属文件后，验证 `totalFiles` 准确更新、空分类自动移除，且幸存 `raw` 原图的 `preview` 指针自动修复为自身（无悬空指针）。
 
-## 修复记录
+## v1.0.0 真机基线验证
 
-- QQ 缓存实际文件名是带符号 CRC64 的 `Cache_...` / `Cache_-...`，且 chatraw/chatimg/chatthumb 位于 3 位十六进制分桶子目录（如 `chatimg/002/Cache_...`）；改用 `CacheName.cacheName` 并按文件名+目录映射，修复了真实扫描只匹配到视频封面、聊天图片全落入未归属的问题。
-- 索引 `files` 对象的值本身没有 `id`；前端加载索引时补上 `f.id`，修复了选中/全选/预览共用空 id 的问题。
-- 视频封面原以 quality=`thumb` 显示为「缩略图」；改为 `video_thumb`，图例与条目显示「视频封面」。
-
-## 待验证/说明
-
-- 预览上下项切换在真实聊天中只验证了首项（1/2699），未逐张切换；键盘/按钮逻辑已实现。
-- 搜索框和聊天类型 chips 接入了与 QQVault 相同的渲染过滤逻辑，本轮未逐屏点测。
-- 系统返回键在详情→预览/对话框→详情的 hook 已实现，本轮只验证了详情返回按钮与一次系统返回；未逐层点测全部组合。
+- 真机真实扫描（QQ 9.3.5 / Android 16，只读）：共 5269 个缓存 / 1.79 GB，约 0.5–0.7 秒；分类与聊天名称/私聊号正确。
+- 隐藏测试根 `/data/local/tmp/qqcache-test`（`--es cacheRoot`）完整删除链路验证通过，`find` 确认仅删除勾选目标。
+- 真实 QQ 缓存不做删除测试，删除逻辑仅在测试根与 JVM 单元测试验证。

@@ -19,7 +19,7 @@ import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Localhost-only server: WebView assets + scan/delete/preview APIs. Requires the per-launch token cookie. */
+/** Localhost-only server: WebView assets + scan/delete/preview/video APIs. Requires per-launch token cookie. */
 final class LocalServer {
     private final Context ctx;
     private final ServerSocket server;
@@ -44,7 +44,7 @@ final class LocalServer {
         while (running) {
             try {
                 Socket s = server.accept();
-                s.setSoTimeout(20000);
+                s.setSoTimeout(30000);
                 pool.execute(() -> handle(s));
             } catch (Exception e) { if (!running) break; }
         }
@@ -57,6 +57,7 @@ final class LocalServer {
         if (l.endsWith(".js")) return "application/javascript; charset=utf-8";
         if (l.endsWith(".json")) return "application/json; charset=utf-8";
         if (l.endsWith(".svg")) return "image/svg+xml";
+        if (l.endsWith(".mp4")) return "video/mp4";
         return "application/octet-stream";
     }
 
@@ -69,6 +70,7 @@ final class LocalServer {
         if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 && b.length >= 12
                 && b[8] == (byte) 'W' && b[9] == (byte) 'E' && b[10] == (byte) 'B' && b[11] == (byte) 'P') return "image/webp";
         if (b0 == 0x42 && b1 == 0x4D) return "image/bmp";
+        if (b.length >= 12 && b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') return "video/mp4";
         return "application/octet-stream";
     }
 
@@ -153,8 +155,8 @@ final class LocalServer {
                 o.put("phase", CacheScanner.phase == null ? "" : CacheScanner.phase);
                 o.put("error", CacheScanner.lastError == null ? JSONObject.NULL : CacheScanner.lastError);
                 o.put("log", new JSONArray(CacheScanner.LOG));
-                o.put("hasIndex", CacheScanner.loadIndex(ctx) != null);
                 JSONObject idx = CacheScanner.loadIndex(ctx);
+                o.put("hasIndex", idx != null);
                 o.put("scannedAt", idx == null ? 0 : idx.optLong("scannedAt", 0));
                 json(out, 200, o.toString()); return;
             }
@@ -166,7 +168,13 @@ final class LocalServer {
             if ("/api/scan".equals(path)) {
                 JSONObject o = new JSONObject();
                 if (CacheScanner.RUNNING.get()) { o.put("started", false); o.put("error", "正在扫描中"); }
-                else { o.put("started", CacheScanner.start(ctx)); }
+                else {
+                    String uin = "";
+                    try {
+                        if (body.length > 0) uin = new JSONObject(new String(body, StandardCharsets.UTF_8)).optString("uin", "");
+                    } catch (Exception ignored) {}
+                    o.put("started", CacheScanner.start(ctx, uin));
+                }
                 json(out, 200, o.toString()); return;
             }
             if ("/api/delete".equals(path)) {
@@ -185,22 +193,44 @@ final class LocalServer {
             if ("/api/preview".equals(path)) {
                 try {
                     String id = param(query, "id");
+                    boolean full = "1".equals(param(query, "full"));
                     JSONObject idx = CacheScanner.loadIndex(ctx);
                     if (idx == null) { send(out, 404, "text/plain", "no index".getBytes(StandardCharsets.UTF_8), null); return; }
                     JSONObject files = idx.optJSONObject("files");
                     JSONObject item = files == null ? null : files.optJSONObject(id);
                     if (item == null) { send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return; }
-                    String pid = item.optString("preview", id);
+                    String pid = full ? item.optString("fullPreview", item.optString("preview", id)) : item.optString("preview", id);
                     JSONObject pf = files.optJSONObject(pid);
                     if (pf == null) pf = item;
                     String root = idx.optString("root", ""), p = pf.optString("path", "");
                     if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
                     byte[] bytes = CacheScanner.rootReadFile(p);
-                    send(out, 200, sniffMime(bytes), bytes, "Cache-Control: no-store\r\n");
+                    send(out, 200, sniffMime(bytes), bytes, "Cache-Control: private, max-age=300\r\n");
                 } catch (Exception e) {
                     String msg = e.getMessage() == null ? e.toString() : e.getMessage();
                     send(out, 500, "text/plain", msg.getBytes(StandardCharsets.UTF_8), null);
                 }
+                return;
+            }
+            if ("/api/video".equals(path)) {
+                try {
+                    String id = param(query, "id");
+                    JSONObject idx = CacheScanner.loadIndex(ctx);
+                    if (idx == null) { send(out, 404, "text/plain", "no index".getBytes(StandardCharsets.UTF_8), null); return; }
+                    JSONObject files = idx.optJSONObject("files");
+                    JSONObject item = files == null ? null : files.optJSONObject(id);
+                    if (item == null || !"video".equals(item.optString("kind", ""))) {
+                        send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return;
+                    }
+                    String root = idx.optString("root", ""), p = item.optString("path", "");
+                    if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) {
+                        send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return;
+                    }
+                    long size = item.optLong("size", -1);
+                    sendHeaders(out, 200, "video/mp4", size, "Cache-Control: no-store\r\n");
+                    if (!"HEAD".equalsIgnoreCase(method)) CacheScanner.rootStreamFile(p, out);
+                    else out.flush();
+                } catch (Exception ignored) {}
                 return;
             }
 

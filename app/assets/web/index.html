@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#f7f3f8">
+<meta name="theme-color" content="#f4f8f6">
 <title>群清 · QQ 缓存清理</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -21,7 +21,7 @@
     </button>
     <div class="topbar-brand">
       <span class="app-mark" id="app-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 10v6M14 10v6"/></svg>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 10v6M14 10v6"/></svg>
       </span>
       <div class="topbar-text">
         <h1 id="page-title">群清</h1>
@@ -50,7 +50,23 @@
       <div class="kind-legend" id="kind-legend"></div>
       <div class="hero-actions">
         <button id="hero-scan-btn" class="btn filled">扫描 QQ 缓存</button>
-        <span id="account-chip" class="account-chip"></span>
+        <button id="account-chip" class="account-chip hidden" type="button"></button>
+      </div>
+    </div>
+
+    <section id="smart-section" class="smart-section hidden" aria-label="快捷专清">
+      <div class="section-head">
+        <h2>快捷专清</h2>
+        <span class="section-sub">按体积、类型或时间快速定位</span>
+      </div>
+      <div id="smart-grid" class="smart-grid"></div>
+    </section>
+
+    <div class="section-head list-head">
+      <h2>按聊天清理</h2>
+      <div class="list-head-actions">
+        <button id="sort-btn" class="pill-btn" type="button" title="切换排序方式">按占用</button>
+        <button id="batch-btn" class="pill-btn" type="button">批量管理</button>
       </div>
     </div>
 
@@ -62,7 +78,7 @@
         <button class="chip" data-type="other" role="tab">未归属</button>
       </div>
       <label class="search">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
         <input id="chat-search" type="search" placeholder="搜索聊天名或号" autocomplete="off">
       </label>
     </div>
@@ -79,14 +95,20 @@
         <span id="detail-type-badge" class="type-badge"></span>
       </div>
       <div class="detail-stats" id="detail-stats"></div>
-      <div class="segmented" id="group-mode" role="tablist" aria-label="分组方式">
-        <button class="active" data-mode="month" role="tab">按月份</button>
-        <button data-mode="size" role="tab">按大小</button>
-      </div>
+      <div class="segmented" id="group-mode" role="tablist" aria-label="分组方式"></div>
+      <div class="chips quality-chips" id="quality-chips" role="tablist" aria-label="按类型筛选"></div>
       <div class="detail-tools">
-        <button id="select-all-btn" class="text-btn">全选</button>
-        <button id="clear-sel-btn" class="text-btn">清空选择</button>
+        <button id="select-all-btn" class="text-btn">全选当前</button>
+        <button id="clear-sel-btn" class="text-btn hidden">清空选择</button>
         <span class="detail-tip" id="detail-tip"></span>
+        <div class="view-switch" id="view-switch" role="group" aria-label="视图模式">
+          <button data-v="grid" class="active" title="宫格视图" aria-label="宫格视图">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          </button>
+          <button data-v="list" title="列表视图" aria-label="列表视图">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          </button>
+        </div>
       </div>
     </div>
     <div id="groups" class="groups"></div>
@@ -94,8 +116,9 @@
 </main>
 
 <div id="selection-bar" class="selection-bar hidden">
-  <div class="sel-info"><b id="sel-count">0 项</b><span id="sel-size">0 B</span></div>
-  <button id="sel-delete-btn" class="btn danger" disabled>删除所选</button>
+  <div class="sel-info"><b id="sel-count">已选 0 项</b><span id="sel-size">0 B</span></div>
+  <button id="sel-cancel-btn" class="btn ghost small hidden">取消</button>
+  <button id="sel-delete-btn" class="btn danger" disabled>清理所选</button>
 </div>
 
 <div id="preview" class="overlay preview hidden" role="dialog" aria-modal="true" aria-label="缓存预览">
@@ -110,11 +133,30 @@
     </span>
   </div>
   <div class="preview-stage" id="preview-stage">
-    <span class="spinner light" id="preview-loader" aria-hidden="true"></span>
-    <img id="preview-img" alt="">
-    <div id="preview-fallback" class="preview-fallback hidden"></div>
+    <div class="preview-track" id="preview-track">
+      <div class="preview-slide"><img id="pv-prev-img" alt=""></div>
+      <div class="preview-slide" id="pv-cur-slide">
+        <span class="spinner light preview-loader" id="preview-loader" aria-hidden="true"></span>
+        <img id="preview-img" alt="">
+        <video id="preview-video" class="hidden" controls playsinline></video>
+        <button id="preview-play-btn" class="play-pill hidden" type="button">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg>
+          <span>播放视频</span>
+        </button>
+        <div id="preview-fallback" class="preview-fallback hidden"></div>
+      </div>
+      <div class="preview-slide"><img id="pv-next-img" alt=""></div>
+    </div>
   </div>
-  <div class="preview-info" id="preview-info"></div>
+  <div class="preview-bottom">
+    <div class="preview-info" id="preview-info"></div>
+    <div class="preview-actions">
+      <button id="preview-select-btn" class="pv-sel-btn" type="button">
+        <span class="pv-check"></span>
+        <span id="preview-select-text">勾选此项</span>
+      </button>
+    </div>
+  </div>
 </div>
 
 <div id="dialog" class="overlay modal hidden" role="dialog" aria-modal="true">
