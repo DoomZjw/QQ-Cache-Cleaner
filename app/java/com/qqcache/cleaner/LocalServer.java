@@ -173,10 +173,15 @@ final class LocalServer {
                 if (CacheScanner.RUNNING.get()) { o.put("started", false); o.put("error", "正在扫描中"); }
                 else {
                     String uin = "";
+                    boolean fast = false;
                     try {
-                        if (body.length > 0) uin = new JSONObject(new String(body, StandardCharsets.UTF_8)).optString("uin", "");
+                        if (body.length > 0) {
+                            JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                            uin = req.optString("uin", "");
+                            fast = req.optBoolean("fast", false);
+                        }
                     } catch (Exception ignored) {}
-                    o.put("started", CacheScanner.start(ctx, uin));
+                    o.put("started", CacheScanner.start(ctx, uin, fast));
                 }
                 json(out, 200, o.toString()); return;
             }
@@ -243,7 +248,7 @@ final class LocalServer {
                     String pid = full ? item.optString("fullPreview", item.optString("preview", id)) : item.optString("preview", id);
                     JSONObject pf = files.optJSONObject(pid);
                     if (pf == null) pf = item;
-                    String root = idx.optString("root", ""), p = pf.optString("path", "");
+                    String root = idx.optString("root", ""), p = CacheScanner.filePath(root, pf);
                     if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
                     byte[] bytes = CacheScanner.rootReadFile(p);
                     send(out, 200, sniffMime(bytes), bytes, "Cache-Control: private, max-age=300\r\n");
@@ -260,10 +265,10 @@ final class LocalServer {
                     if (idx == null) { send(out, 404, "text/plain", "no index".getBytes(StandardCharsets.UTF_8), null); return; }
                     JSONObject files = idx.optJSONObject("files");
                     JSONObject item = files == null ? null : files.optJSONObject(id);
-                    if (item == null || !"video".equals(item.optString("kind", ""))) {
+                    if (item == null || !"video".equals(CacheScanner.fileKind(item))) {
                         send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return;
                     }
-                    String root = idx.optString("root", ""), p = item.optString("path", "");
+                    String root = idx.optString("root", ""), p = CacheScanner.filePath(root, item);
                     if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) {
                         send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return;
                     }

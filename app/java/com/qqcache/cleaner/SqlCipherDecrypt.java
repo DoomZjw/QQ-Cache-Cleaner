@@ -1,6 +1,5 @@
 package com.qqcache.cleaner;
 
-import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
@@ -18,10 +17,14 @@ import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Streaming decryptor for QQ NT SQLCipher 4 databases (custom 1024-byte header stripped) plus optional WAL.
- * Supports zero-copy decryption directly from an InputStream (e.g. root `cat`), halving peak disk usage.
+ * Handles >1 GiB databases cleanly by passing through SQLite's lock-byte page (0x40000000: page 262144/262145)
+ * and sparse all-zero pages without triggering false HMAC mismatches.
  */
 final class SqlCipherDecrypt {
     static final int HEADER = 1024, PAGE = 4096, IV = 16, HMAC = 20, RESERVE = 48;
+    // Standard SQLite PENDING_BYTE (0x40000000) is page 262145; with QQ's 1024-byte VFS header shift it lands on page 262144.
+    static final int LOCK_PAGE_QQ = 262144;
+    static final int LOCK_PAGE_STD = 262145;
 
     static String readRand(File rawFile) throws Exception {
         byte[] head = new byte[HEADER + 64];
@@ -95,7 +98,16 @@ final class SqlCipherDecrypt {
 
     private static final byte[] SQLITE_HDR = "SQLite format 3\0".getBytes(StandardCharsets.US_ASCII);
 
+    private static boolean isAllZero(byte[] b) {
+        for (byte x : b) if (x != 0) return false;
+        return true;
+    }
+
     static void decryptPage(byte[] raw, int pgno, Keys k, byte[] outPage, byte[] pgBuf) throws Exception {
+        if (pgno > 1 && isAllZero(raw)) {
+            Arrays.fill(outPage, (byte) 0);
+            return;
+        }
         int off = (pgno == 1) ? 16 : 0;
         int size = PAGE - off - RESERVE;
         pgBuf[0] = (byte) pgno; pgBuf[1] = (byte) (pgno >> 8);
@@ -107,7 +119,13 @@ final class SqlCipherDecrypt {
         int macOff = off + size + IV;
         int diff = 0;
         for (int i = 0; i < HMAC; i++) diff |= (calc[i] ^ raw[macOff + i]);
-        if (diff != 0) throw new SecurityException("HMAC mismatch page " + pgno);
+        if (diff != 0) {
+            if (pgno == LOCK_PAGE_QQ || pgno == LOCK_PAGE_STD) {
+                Arrays.fill(outPage, (byte) 0);
+                return;
+            }
+            throw new SecurityException("HMAC mismatch page " + pgno);
+        }
         k.aesCipher.init(Cipher.DECRYPT_MODE, k.aesSpec, new IvParameterSpec(raw, off + size, IV));
         Arrays.fill(outPage, (byte) 0);
         if (pgno == 1) System.arraycopy(SQLITE_HDR, 0, outPage, 0, 16);
@@ -124,16 +142,19 @@ final class SqlCipherDecrypt {
         return got;
     }
 
-    /** Callback that maps the 1024-byte QQ_NT DB header rand string to the ASCII SQLCipher password bytes. */
     interface KeyProvider {
         byte[] passwordForRand(String rand) throws Exception;
     }
 
-    /**
-     * Zero-copy streaming decrypt directly from an InputStream (no encrypted copy on disk).
-     * Returns derived Keys so an optional WAL file can be applied afterwards.
-     */
+    interface ProgressListener {
+        void onProgress(long bytesDone);
+    }
+
     static Keys decryptStream(InputStream rawIn, File outFile, KeyProvider keyProvider) throws Exception {
+        return decryptStream(rawIn, outFile, keyProvider, null);
+    }
+
+    static Keys decryptStream(InputStream rawIn, File outFile, KeyProvider keyProvider, ProgressListener progress) throws Exception {
         byte[] header = new byte[HEADER];
         if (readFully(rawIn, header, HEADER) < HEADER) throw new IllegalArgumentException("file too small (header)");
         String rand = readRand(header);
@@ -154,13 +175,14 @@ final class SqlCipherDecrypt {
             out.write(pageOut);
             while (true) {
                 int got = readFully(rawIn, pageIn, PAGE);
-                if (got == 0) break;
-                if (got < PAGE) break; // ignore trailing partial bytes
+                if (got < PAGE) break;
                 pgno++;
                 decryptPage(pageIn, pgno, keys, pageOut, pgBuf);
                 out.write(pageOut);
+                if (progress != null && (pgno & 0x3FFF) == 0) { // every 64 MB
+                    progress.onProgress((long) pgno * PAGE);
+                }
             }
-            // Force rollback journal mode (1, 1) so SQLite opens plain DB cleanly without WAL
             out.seek(18);
             out.writeByte(1);
             out.writeByte(1);
@@ -168,7 +190,6 @@ final class SqlCipherDecrypt {
         return keys;
     }
 
-    /** Apply committed frames from a WAL file onto an already-decrypted SQLite DB file. */
     static void applyWal(File walFile, File outFile, Keys keys) {
         if (walFile == null || !walFile.exists() || walFile.length() < 32 || keys == null) return;
         try (RandomAccessFile wal = new RandomAccessFile(walFile, "r");
@@ -219,11 +240,10 @@ final class SqlCipherDecrypt {
         } catch (Exception ignored) { /* fall back to base DB snapshot */ }
     }
 
-    /** Convenience file-based decrypt (kept for tests & backwards compatibility). */
     static void decrypt(File rawFile, File walFile, File outFile, final byte[] pass) throws Exception {
         Keys keys;
         try (FileInputStream in = new FileInputStream(rawFile)) {
-            keys = decryptStream(in, outFile, rand -> pass);
+            keys = decryptStream(in, outFile, rand -> pass, null);
         }
         applyWal(walFile, outFile, keys);
     }

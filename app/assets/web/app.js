@@ -189,8 +189,9 @@ function statusDetail(st) {
   return String(log[log.length - 1]).replace(/^\[\d+ms\]\s*/, '');
 }
 function updateScanUI() {
-  const heroBtn = $('#hero-scan-btn'), scanBtn = $('#scan-btn');
+  const heroBtn = $('#hero-scan-btn'), fastBtn = $('#hero-fast-btn'), scanBtn = $('#scan-btn');
   if (scanBtn) scanBtn.disabled = state.scanning;
+  if (fastBtn) fastBtn.disabled = state.scanning;
   if (heroBtn) {
     heroBtn.disabled = state.scanning;
     heroBtn.textContent = state.scanning ? '正在扫描…' : (state.scanError && !state.index ? '重试扫描' : (state.index ? '重新扫描' : '扫描 QQ 缓存'));
@@ -205,13 +206,16 @@ function updateScanUI() {
   }
 }
 
-async function startScan(targetUin = '') {
+async function startScan(targetUin = '', fast = false) {
   if (state.scanning) return;
   state.scanning = true; state.scanError = '';
   updateScanUI();
-  setScanBanner('准备扫描…', targetUin ? `切换到 QQ ${targetUin}` : '');
+  setScanBanner(fast ? '准备极速直扫…' : '准备扫描…', targetUin ? `切换到 QQ ${targetUin}` : '');
   try {
-    const r = await apiPost('/api/scan', targetUin ? { uin: targetUin } : {});
+    const payload = {};
+    if (targetUin) payload.uin = targetUin;
+    if (fast) payload.fast = true;
+    const r = await apiPost('/api/scan', payload);
     if (r && r.started === false) {
       if ((r.error || '').includes('正在扫描')) { pollScan(); return; }
       throw new Error(r.error || '无法开始扫描');
@@ -262,7 +266,13 @@ async function pollScan() {
 function applyIndex(idx, keepDetailUI) {
   state.index = idx;
   state.files = idx.files || {};
-  for (const fid of Object.keys(state.files)) state.files[fid].id = fid;
+  for (const fid of Object.keys(state.files)) {
+    const f = state.files[fid];
+    f.id = fid;
+    if (!f.name && f.rel) { const sl = f.rel.lastIndexOf('/'); f.name = sl >= 0 ? f.rel.substring(sl + 1) : f.rel; }
+    if (!f.kind) f.kind = f.quality === 'video' ? 'video' : (f.quality === 'video_thumb' ? 'video_thumb' : 'image');
+    if (!f.chats) f.chats = [];
+  }
   state.chats = idx.chats || [];
   state.chatById = {};
   for (const c of state.chats) state.chatById[c.id] = c;
@@ -1177,6 +1187,7 @@ function bindEvents() {
   $('#theme-btn').addEventListener('click', () => { const dark = !state.dark; LS.set('dark', dark); applyTheme(dark); });
   $('#scan-btn').addEventListener('click', () => { if (!state.scanning) startScan(); });
   $('#hero-scan-btn').addEventListener('click', () => { if (!state.scanning) startScan(); });
+  $('#hero-fast-btn').addEventListener('click', () => { if (!state.scanning) startScan('', true); });
   $('#account-chip').addEventListener('click', openAccountDialog);
   $('#back-btn').addEventListener('click', () => { if (state.view === 'detail') goHome(); });
 

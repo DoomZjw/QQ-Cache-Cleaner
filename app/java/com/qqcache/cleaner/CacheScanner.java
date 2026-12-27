@@ -199,8 +199,27 @@ final class CacheScanner {
         throw new RuntimeException("找不到 su（请在 root 管理器里授权）: " + last);
     }
 
+    static String filePath(String root, JSONObject fo) {
+        if (fo == null) return "";
+        String p = fo.optString("path", "");
+        if (!p.isEmpty()) return p;
+        String rel = fo.optString("rel", "");
+        if (rel.isEmpty() || root == null || root.isEmpty()) return "";
+        return root + "/" + rel;
+    }
+
+    static String fileKind(JSONObject fo) {
+        if (fo == null) return "";
+        String k = fo.optString("kind", "");
+        if (!k.isEmpty()) return k;
+        String q = fo.optString("quality", "");
+        if ("video".equals(q)) return "video";
+        if ("video_thumb".equals(q)) return "video_thumb";
+        return "image";
+    }
+
     /** Zero-copy streaming decrypt from a root-owned QQ database straight into plainOut (no encrypted DB copy on disk). */
-    static void rootDecryptDb(String remoteDb, String remoteWal, long walSize, File plainOut, File tmpWal, final String uidHash) throws Exception {
+    static void rootDecryptDb(final String label, String remoteDb, String remoteWal, long dbSize, long walSize, File plainOut, File tmpWal, final String uidHash) throws Exception {
         java.lang.Process p = startRootCmd("cat -- " + shEscape(remoteDb));
         SqlCipherDecrypt.Keys keys;
         ByteArrayOutputStream eb = new ByteArrayOutputStream();
@@ -213,7 +232,11 @@ final class CacheScanner {
         errDrainer.setDaemon(true);
         errDrainer.start();
         try (InputStream in = p.getInputStream()) {
-            keys = SqlCipherDecrypt.decryptStream(in, plainOut, rand -> md5hex(uidHash + rand).getBytes(StandardCharsets.US_ASCII));
+            SqlCipherDecrypt.ProgressListener pl = dbSize > 32L * 1024 * 1024 ? done -> {
+                int pct = (int) Math.min(99, (done * 100L) / Math.max(1L, dbSize));
+                phase = "流式解密 " + label + " (" + fmtSize(done) + " / " + fmtSize(dbSize) + " · " + pct + "%)";
+            } : null;
+            keys = SqlCipherDecrypt.decryptStream(in, plainOut, rand -> md5hex(uidHash + rand).getBytes(StandardCharsets.US_ASCII), pl);
         } finally {
             try { p.destroy(); } catch (Exception ignored) {}
         }
@@ -364,12 +387,13 @@ final class CacheScanner {
         return idx;
     }
 
-    static boolean start(Context ctx) { return start(ctx, ""); }
+    static boolean start(Context ctx) { return start(ctx, "", false); }
+    static boolean start(Context ctx, final String targetUin) { return start(ctx, targetUin, false); }
 
-    static boolean start(Context ctx, final String targetUin) {
+    static boolean start(Context ctx, final String targetUin, final boolean fastCacheOnly) {
         final Context app = ctx.getApplicationContext();
         if (!RUNNING.compareAndSet(false, true)) return false;
-        Thread t = new Thread(() -> runScan(app, targetUin == null ? "" : targetUin.trim()), "qqcache-scan");
+        Thread t = new Thread(() -> runScan(app, targetUin == null ? "" : targetUin.trim(), fastCacheOnly), "qqcache-scan");
         t.setDaemon(true);
         t.start();
         return true;
@@ -507,8 +531,8 @@ final class CacheScanner {
         return false;
     }
 
-    static void runScan(Context ctx, String targetUin) {
-        lastError = null; LOG.clear(); T0 = System.currentTimeMillis(); phase = "检测 QQ 账号与存储空间";
+    static void runScan(Context ctx, String targetUin, boolean fastCacheOnly) {
+        lastError = null; LOG.clear(); T0 = System.currentTimeMillis(); phase = fastCacheOnly ? "极速直扫 QQ 缓存" : "检测 QQ 账号与存储空间";
         DEBUG_LOG = debugEnabled(ctx);
         clearPreviewCache();
         File work = workDir(ctx);
@@ -518,179 +542,180 @@ final class CacheScanner {
             deleteTree(dbDir); deleteTree(uidMeta); deleteTree(plain); deleteTree(scripts);
             dbDir.mkdirs(); plain.mkdirs(); scripts.mkdirs();
             long usable = work.getUsableSpace();
-            log("开始扫描（可用空间 " + fmtSize(usable) + "）");
+            log("开始扫描（可用空间 " + fmtSize(usable) + (fastCacheOnly ? "，极速免解密模式" : "") + "）");
 
-            // Stage 1: Lightweight probe of nt_db dirs, file sizes, gpro names, and files/uid
-            File shProbe = new File(scripts, "probe.sh");
-            String sProbe = "#!/system/bin/sh\n"
-                    + "DB=" + shEscape(QQ_DB) + "\n"
-                    + "UID=" + shEscape(QQ_UID) + "\n"
-                    + "if [ ! -d \"$DB\" ]; then echo NO_QQ_DB; exit 0; fi\n"
-                    + "for d in \"$DB\"/nt_qq_*; do\n"
-                    + "  [ -d \"$d\" ] || continue\n"
-                    + "  dn=$(basename \"$d\")\n"
-                    + "  t1=0; t2=0\n"
-                    + "  [ -f \"$d/nt_msg.db\" ] && t1=$(stat -c '%Y' \"$d/nt_msg.db\" 2>/dev/null || echo 0)\n"
-                    + "  [ -f \"$d/nt_msg.db-wal\" ] && t2=$(stat -c '%Y' \"$d/nt_msg.db-wal\" 2>/dev/null || echo 0)\n"
-                    + "  [ \"$t2\" -gt \"$t1\" ] 2>/dev/null && t1=\"$t2\"\n"
-                    + "  printf 'DIR|%s|%s\\n' \"$dn\" \"$t1\"\n"
-                    + "  for n in nt_msg.db nt_msg.db-wal group_info.db group_info.db-wal profile_info.db profile_info.db-wal; do\n"
-                    + "    if [ -f \"$d/$n\" ]; then\n"
-                    + "      sz=$(stat -c '%s' \"$d/$n\" 2>/dev/null || echo 0)\n"
-                    + "      printf 'SZ|%s|%s|%s\\n' \"$dn\" \"$n\" \"$sz\"\n"
-                    + "    fi\n"
-                    + "  done\n"
-                    + "  for f in \"$d\"/*u_*; do\n"
-                    + "    [ -e \"$f\" ] && printf 'GPRO|%s\\n' \"$(basename \"$f\")\"\n"
-                    + "  done\n"
-                    + "done\n"
-                    + "if [ -d \"$UID\" ]; then\n"
-                    + "  echo UID_DIR_OK\n"
-                    + "  for f in \"$UID\"/*; do\n"
-                    + "    [ -e \"$f\" ] && printf 'UIDF|%s\\n' \"$(basename \"$f\")\"\n"
-                    + "  done\n"
-                    + "else\n"
-                    + "  echo UID_DIR_MISSING\n"
-                    + "fi\n"
-                    + "echo PROBE_DONE\n";
-            writeText(shProbe, sProbe);
-            String probeOut = runRoot(shProbe.getAbsolutePath(), work);
-            if (probeOut.contains("NO_QQ_DB")) throw new RuntimeException("找不到 QQ 数据库；请确认已安装并登录 QQ，并允许 root");
-            if (!probeOut.contains("PROBE_DONE")) throw new RuntimeException("探测 QQ 目录失败: " + probeOut.trim());
-
-            Map<String, Long> ntDirs = new LinkedHashMap<String, Long>();
-            Map<String, Map<String, Long>> sizesByDir = new HashMap<String, Map<String, Long>>();
-            List<String> uidNames = new ArrayList<String>();
-            List<String> gproNames = new ArrayList<String>();
-            boolean uidDirExists = probeOut.contains("UID_DIR_OK");
-            for (String line : probeOut.split("\n")) {
-                if (line.startsWith("DIR|")) {
-                    String[] parts = line.split("\\|");
-                    if (parts.length >= 3) {
-                        long lm = 0; try { lm = Long.parseLong(parts[2].trim()); } catch (Exception ignored) {}
-                        ntDirs.put(parts[1].trim(), lm);
-                    }
-                } else if (line.startsWith("SZ|")) {
-                    String[] parts = line.split("\\|");
-                    if (parts.length >= 4) {
-                        String dn = parts[1].trim(), fn = parts[2].trim();
-                        long sz = 0; try { sz = Long.parseLong(parts[3].trim()); } catch (Exception ignored) {}
-                        Map<String, Long> dm = sizesByDir.get(dn);
-                        if (dm == null) { dm = new HashMap<String, Long>(); sizesByDir.put(dn, dm); }
-                        dm.put(fn, sz);
-                    }
-                } else if (line.startsWith("UIDF|")) {
-                    uidNames.add(line.substring(5).trim());
-                } else if (line.startsWith("GPRO|")) {
-                    gproNames.add(line.substring(5).trim());
-                }
-            }
-            if (ntDirs.isEmpty()) throw new RuntimeException("QQ 的 nt_db 下没有找到任何账号数据库目录");
-            log("探测到 " + ntDirs.size() + " 个账号目录，files/uid " + (uidDirExists ? (uidNames.size() + " 项") : "不存在"));
-
-            List<Identity> allIds = resolveIdentities(ntDirs, uidNames, gproNames, null);
-            if (allIds.size() < ntDirs.size() && usable > 48L * 1024 * 1024) {
-                phase = "从 QQ 配置中定位账号 UID";
-                log("启用 beacon/mmkv/shared_prefs 兜底查找 UID");
-                uidMeta.mkdirs();
-                File shMeta = new File(scripts, "probe_meta.sh");
-                String sMeta = "#!/system/bin/sh\n"
-                        + "QQ=" + shEscape(QQ_DATA) + "\n"
-                        + "OUT=" + shEscape(uidMeta.getAbsolutePath()) + "\n"
-                        + "mkdir -p \"$OUT/beacon\" \"$OUT/sp\" \"$OUT/mmkv\" \"$OUT/uid\"\n"
-                        + "i=0\n"
-                        + "for b in \"$QQ\"/databases/beacon_db* \"$QQ\"/databases/nt_db/*.db; do\n"
-                        + "  [ -f \"$b\" ] || continue\n"
-                        + "  sz=$(stat -c '%s' \"$b\" 2>/dev/null || echo 99999999)\n"
-                        + "  if [ \"$sz\" -le 33554432 ] 2>/dev/null; then cp -f \"$b\" \"$OUT/beacon/$i.dat\" 2>/dev/null || true; i=$((i+1)); fi\n"
-                        + "done\n"
-                        + "if [ -d \"$QQ/shared_prefs\" ]; then\n"
-                        + "  for f in \"$QQ/shared_prefs\"/*.xml; do\n"
-                        + "    [ -f \"$f\" ] || continue\n"
-                        + "    sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 99999999)\n"
-                        + "    if [ \"$sz\" -le 4194304 ] 2>/dev/null; then cp -f \"$f\" \"$OUT/sp/$i.xml\" 2>/dev/null || true; i=$((i+1)); fi\n"
-                        + "  done\n"
-                        + "fi\n"
-                        + "if [ -d \"$QQ/files/mmkv\" ]; then\n"
-                        + "  find \"$QQ/files/mmkv\" -maxdepth 2 -type f 2>/dev/null | while IFS= read -r f; do\n"
-                        + "    case \"$f\" in *.crc) continue;; esac\n"
-                        + "    sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 99999999)\n"
-                        + "    if [ \"$sz\" -le 4194304 ] 2>/dev/null; then cp -f \"$f\" \"$OUT/mmkv/$i.dat\" 2>/dev/null || true; i=$((i+1)); fi\n"
-                        + "  done\n"
-                        + "fi\n"
-                        + "if [ -d \"$QQ/files/uid\" ]; then\n"
-                        + "  for f in \"$QQ/files/uid\"/*; do\n"
-                        + "    [ -f \"$f\" ] || continue\n"
-                        + "    sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 99999999)\n"
-                        + "    if [ \"$sz\" -le 4194304 ] 2>/dev/null; then cp -f \"$f\" \"$OUT/uid/$i.dat\" 2>/dev/null || true; i=$((i+1)); fi\n"
-                        + "  done\n"
-                        + "fi\n"
-                        + "chown -R " + Process.myUid() + ":" + Process.myUid() + " \"$OUT\" 2>/dev/null || true\n"
-                        + "chmod -R u+rwX \"$OUT\" 2>/dev/null || true\n"
-                        + "restorecon -R \"$OUT\" 2>/dev/null || true\n"
-                        + "echo META_OK\n";
-                writeText(shMeta, sMeta);
-                runRoot(shMeta.getAbsolutePath(), work);
-                allIds = resolveIdentities(ntDirs, uidNames, gproNames, uidMeta);
-                deleteTree(uidMeta);
-            }
-
-            Identity id = allIds.isEmpty() ? null : selectIdentity(allIds, targetUin);
-            if (id != null && sizesByDir.containsKey(id.ntDirName)) id.dbSizes.putAll(sizesByDir.get(id.ntDirName));
-
-            long ntMsgSize = (id != null && id.dbSizes.containsKey("nt_msg.db")) ? id.dbSizes.get("nt_msg.db") : 0L;
-            long giSize = (id != null && id.dbSizes.containsKey("group_info.db")) ? id.dbSizes.get("group_info.db") : 0L;
-            long piSize = (id != null && id.dbSizes.containsKey("profile_info.db")) ? id.dbSizes.get("profile_info.db") : 0L;
-            long needDbBytes = ntMsgSize + giSize + piSize;
-            log("核心库总大小 " + fmtSize(needDbBytes) + " (nt_msg=" + fmtSize(ntMsgSize) + ", group=" + fmtSize(giSize) + ", profile=" + fmtSize(piSize) + ")");
-
-            boolean lowSpaceMode = false;
-            String lowSpaceReason = "";
+            List<Identity> allIds = new ArrayList<Identity>();
+            Identity id = null;
+            boolean lowSpaceMode = fastCacheOnly;
+            String lowSpaceReason = fastCacheOnly ? "已使用极速免解密模式直接扫描缓存（不解密聊天库，0 临时空间占用）；如需按具体群聊/私聊分类，点击顶部刷新即可全量扫描。" : "";
             QqParser.Result res = null;
 
-            if (id == null) {
-                lowSpaceMode = true;
-                lowSpaceReason = "未能匹配到账号 UID（已切换为免解密直扫模式，仍可直接清理大文件、视频与原图缓存）";
-                log(lowSpaceReason);
-            } else if (usable < needDbBytes + 64L * 1024 * 1024) {
-                lowSpaceMode = true;
-                lowSpaceReason = "手机可用空间仅 " + fmtSize(usable) + "，暂不足以解密 " + fmtSize(needDbBytes) + " 的 QQ 聊天库；已自动切换为低空间直扫模式，可先清理大文件/视频/原图腾出空间后再点重新扫描获取完整聊天分类。";
-                log("空间不足(" + fmtSize(usable) + " < " + fmtSize(needDbBytes + 64L * 1024 * 1024) + ")，启用低空间直扫模式");
-            } else {
-                // Zero-copy streaming decrypt directly from root cat -> plain/*.db (uses 1x space instead of 2x!)
-                try {
-                    String srcDir = QQ_DB + "/" + id.ntDirName;
-                    String uidHash = md5hex(id.uid);
-                    for (String name : new String[]{"nt_msg", "group_info", "profile_info"}) {
-                        long dsz = id.dbSizes.containsKey(name + ".db") ? id.dbSizes.get(name + ".db") : 0L;
-                        if (dsz <= 0) { log("缺失 " + name + ".db，跳过"); continue; }
-                        long wsz = id.dbSizes.containsKey(name + ".db-wal") ? id.dbSizes.get(name + ".db-wal") : 0L;
-                        phase = "流式解密 " + name + ".db (" + fmtSize(dsz) + ")";
-                        rootDecryptDb(srcDir + "/" + name + ".db", srcDir + "/" + name + ".db-wal", wsz,
-                                new File(plain, name + ".db"), new File(dbDir, name + ".db-wal"), uidHash);
+            if (!fastCacheOnly) {
+                File shProbe = new File(scripts, "probe.sh");
+                String sProbe = "#!/system/bin/sh\n"
+                        + "DB=" + shEscape(QQ_DB) + "\n"
+                        + "UID=" + shEscape(QQ_UID) + "\n"
+                        + "if [ ! -d \"$DB\" ]; then echo NO_QQ_DB; exit 0; fi\n"
+                        + "for d in \"$DB\"/nt_qq_*; do\n"
+                        + "  [ -d \"$d\" ] || continue\n"
+                        + "  dn=$(basename \"$d\")\n"
+                        + "  t1=0; t2=0\n"
+                        + "  [ -f \"$d/nt_msg.db\" ] && t1=$(stat -c '%Y' \"$d/nt_msg.db\" 2>/dev/null || echo 0)\n"
+                        + "  [ -f \"$d/nt_msg.db-wal\" ] && t2=$(stat -c '%Y' \"$d/nt_msg.db-wal\" 2>/dev/null || echo 0)\n"
+                        + "  [ \"$t2\" -gt \"$t1\" ] 2>/dev/null && t1=\"$t2\"\n"
+                        + "  printf 'DIR|%s|%s\\n' \"$dn\" \"$t1\"\n"
+                        + "  for n in nt_msg.db nt_msg.db-wal group_info.db group_info.db-wal profile_info.db profile_info.db-wal; do\n"
+                        + "    if [ -f \"$d/$n\" ]; then\n"
+                        + "      sz=$(stat -c '%s' \"$d/$n\" 2>/dev/null || echo 0)\n"
+                        + "      printf 'SZ|%s|%s|%s\\n' \"$dn\" \"$n\" \"$sz\"\n"
+                        + "    fi\n"
+                        + "  done\n"
+                        + "  for f in \"$d\"/*u_*; do\n"
+                        + "    [ -e \"$f\" ] && printf 'GPRO|%s\\n' \"$(basename \"$f\")\"\n"
+                        + "  done\n"
+                        + "done\n"
+                        + "if [ -d \"$UID\" ]; then\n"
+                        + "  echo UID_DIR_OK\n"
+                        + "  for f in \"$UID\"/*; do\n"
+                        + "    [ -e \"$f\" ] && printf 'UIDF|%s\\n' \"$(basename \"$f\")\"\n"
+                        + "  done\n"
+                        + "else\n"
+                        + "  echo UID_DIR_MISSING\n"
+                        + "fi\n"
+                        + "echo PROBE_DONE\n";
+                writeText(shProbe, sProbe);
+                String probeOut = runRoot(shProbe.getAbsolutePath(), work);
+                if (probeOut.contains("NO_QQ_DB")) throw new RuntimeException("找不到 QQ 数据库；请确认已安装并登录 QQ，并允许 root");
+                if (!probeOut.contains("PROBE_DONE")) throw new RuntimeException("探测 QQ 目录失败: " + probeOut.trim());
+
+                Map<String, Long> ntDirs = new LinkedHashMap<String, Long>();
+                Map<String, Map<String, Long>> sizesByDir = new HashMap<String, Map<String, Long>>();
+                List<String> uidNames = new ArrayList<String>();
+                List<String> gproNames = new ArrayList<String>();
+                boolean uidDirExists = probeOut.contains("UID_DIR_OK");
+                for (String line : probeOut.split("\n")) {
+                    if (line.startsWith("DIR|")) {
+                        String[] parts = line.split("\\|");
+                        if (parts.length >= 3) {
+                            long lm = 0; try { lm = Long.parseLong(parts[2].trim()); } catch (Exception ignored) {}
+                            ntDirs.put(parts[1].trim(), lm);
+                        }
+                    } else if (line.startsWith("SZ|")) {
+                        String[] parts = line.split("\\|");
+                        if (parts.length >= 4) {
+                            String dn = parts[1].trim(), fn = parts[2].trim();
+                            long sz = 0; try { sz = Long.parseLong(parts[3].trim()); } catch (Exception ignored) {}
+                            Map<String, Long> dm = sizesByDir.get(dn);
+                            if (dm == null) { dm = new HashMap<String, Long>(); sizesByDir.put(dn, dm); }
+                            dm.put(fn, sz);
+                        }
+                    } else if (line.startsWith("UIDF|")) {
+                        uidNames.add(line.substring(5).trim());
+                    } else if (line.startsWith("GPRO|")) {
+                        gproNames.add(line.substring(5).trim());
                     }
-                    log("数据库流式解密完成");
-                    phase = "解析聊天与嵌套转发引用";
-                    res = QqParser.parse(plain, id.uin, id.uid);
-                    if (id.uin.isEmpty() && res.profile != null) {
-                        String recovered = res.profile.optString("uin", "");
-                        if (!recovered.isEmpty()) id.uin = recovered;
-                    }
-                    int nested = res.nestedInlineResolved + res.nestedResidResolved + res.nestedPreviewResolved;
-                    log("解析完成: " + res.fullGroups.length() + " 个会话" + (nested > 0 ? ("，还原嵌套转发 " + nested + " 条") : ""));
-                } catch (Throwable dt) {
-                    if (isNoSpaceError(dt)) {
+                }
+                if (ntDirs.isEmpty()) throw new RuntimeException("QQ 的 nt_db 下没有找到任何账号数据库目录");
+                log("探测到 " + ntDirs.size() + " 个账号目录，files/uid " + (uidDirExists ? (uidNames.size() + " 项") : "不存在"));
+
+                allIds = resolveIdentities(ntDirs, uidNames, gproNames, null);
+                if (allIds.size() < ntDirs.size() && usable > 48L * 1024 * 1024) {
+                    phase = "从 QQ 配置中定位账号 UID";
+                    log("启用 beacon/mmkv/shared_prefs 兜底查找 UID");
+                    uidMeta.mkdirs();
+                    File shMeta = new File(scripts, "probe_meta.sh");
+                    String sMeta = "#!/system/bin/sh\n"
+                            + "QQ=" + shEscape(QQ_DATA) + "\n"
+                            + "OUT=" + shEscape(uidMeta.getAbsolutePath()) + "\n"
+                            + "mkdir -p \"$OUT/beacon\" \"$OUT/sp\" \"$OUT/mmkv\" \"$OUT/uid\"\n"
+                            + "i=0\n"
+                            + "for b in \"$QQ\"/databases/beacon_db* \"$QQ\"/databases/nt_db/*.db; do\n"
+                            + "  [ -f \"$b\" ] || continue\n"
+                            + "  sz=$(stat -c '%s' \"$b\" 2>/dev/null || echo 99999999)\n"
+                            + "  if [ \"$sz\" -le 33554432 ] 2>/dev/null; then cp -f \"$b\" \"$OUT/beacon/$i.dat\" 2>/dev/null || true; i=$((i+1)); fi\n"
+                            + "done\n"
+                            + "if [ -d \"$QQ/shared_prefs\" ]; then\n"
+                            + "  for f in \"$QQ/shared_prefs\"/*.xml; do\n"
+                            + "    [ -f \"$f\" ] || continue\n"
+                            + "    sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 99999999)\n"
+                            + "    if [ \"$sz\" -le 4194304 ] 2>/dev/null; then cp -f \"$f\" \"$OUT/sp/$i.xml\" 2>/dev/null || true; i=$((i+1)); fi\n"
+                            + "  done\n"
+                            + "fi\n"
+                            + "if [ -d \"$QQ/files/mmkv\" ]; then\n"
+                            + "  find \"$QQ/files/mmkv\" -maxdepth 2 -type f 2>/dev/null | while IFS= read -r f; do\n"
+                            + "    case \"$f\" in *.crc) continue;; esac\n"
+                            + "    sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 99999999)\n"
+                            + "    if [ \"$sz\" -le 4194304 ] 2>/dev/null; then cp -f \"$f\" \"$OUT/mmkv/$i.dat\" 2>/dev/null || true; i=$((i+1)); fi\n"
+                            + "  done\n"
+                            + "fi\n"
+                            + "if [ -d \"$QQ/files/uid\" ]; then\n"
+                            + "  for f in \"$QQ/files/uid\"/*; do\n"
+                            + "    [ -f \"$f\" ] || continue\n"
+                            + "    sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 99999999)\n"
+                            + "    if [ \"$sz\" -le 4194304 ] 2>/dev/null; then cp -f \"$f\" \"$OUT/uid/$i.dat\" 2>/dev/null || true; i=$((i+1)); fi\n"
+                            + "  done\n"
+                            + "fi\n"
+                            + "chown -R " + Process.myUid() + ":" + Process.myUid() + " \"$OUT\" 2>/dev/null || true\n"
+                            + "chmod -R u+rwX \"$OUT\" 2>/dev/null || true\n"
+                            + "restorecon -R \"$OUT\" 2>/dev/null || true\n"
+                            + "echo META_OK\n";
+                    writeText(shMeta, sMeta);
+                    runRoot(shMeta.getAbsolutePath(), work);
+                    allIds = resolveIdentities(ntDirs, uidNames, gproNames, uidMeta);
+                    deleteTree(uidMeta);
+                }
+
+                id = allIds.isEmpty() ? null : selectIdentity(allIds, targetUin);
+                if (id != null && sizesByDir.containsKey(id.ntDirName)) id.dbSizes.putAll(sizesByDir.get(id.ntDirName));
+
+                long ntMsgSize = (id != null && id.dbSizes.containsKey("nt_msg.db")) ? id.dbSizes.get("nt_msg.db") : 0L;
+                long giSize = (id != null && id.dbSizes.containsKey("group_info.db")) ? id.dbSizes.get("group_info.db") : 0L;
+                long piSize = (id != null && id.dbSizes.containsKey("profile_info.db")) ? id.dbSizes.get("profile_info.db") : 0L;
+                long needDbBytes = ntMsgSize + giSize + piSize;
+                log("核心库总大小 " + fmtSize(needDbBytes) + " (nt_msg=" + fmtSize(ntMsgSize) + ", group=" + fmtSize(giSize) + ", profile=" + fmtSize(piSize) + ")");
+
+                if (id == null) {
+                    lowSpaceMode = true;
+                    lowSpaceReason = "未能匹配到账号 UID，已自动切换为免解密直扫模式，仍可直接清理大文件、视频与原图缓存。";
+                    log(lowSpaceReason);
+                } else if (usable < needDbBytes + 160L * 1024 * 1024) {
+                    lowSpaceMode = true;
+                    lowSpaceReason = "手机可用空间仅 " + fmtSize(usable) + "，暂不足以安全解密 " + fmtSize(needDbBytes) + " 的 QQ 聊天库；已自动切换为低空间直扫模式，请先清理大文件/视频/原图腾出空间后再点刷新获取完整按聊天归类。";
+                    log("空间不足(" + fmtSize(usable) + " < " + fmtSize(needDbBytes + 160L * 1024 * 1024) + ")，启用低空间直扫模式");
+                } else {
+                    try {
+                        String srcDir = QQ_DB + "/" + id.ntDirName;
+                        String uidHash = md5hex(id.uid);
+                        for (String name : new String[]{"nt_msg", "group_info", "profile_info"}) {
+                            long dsz = id.dbSizes.containsKey(name + ".db") ? id.dbSizes.get(name + ".db") : 0L;
+                            if (dsz <= 0) { log("缺失 " + name + ".db，跳过"); continue; }
+                            long wsz = id.dbSizes.containsKey(name + ".db-wal") ? id.dbSizes.get(name + ".db-wal") : 0L;
+                            phase = "流式解密 " + name + ".db (" + fmtSize(dsz) + ")";
+                            rootDecryptDb(name + ".db", srcDir + "/" + name + ".db", srcDir + "/" + name + ".db-wal", dsz, wsz,
+                                    new File(plain, name + ".db"), new File(dbDir, name + ".db-wal"), uidHash);
+                        }
+                        log("数据库流式解密完成");
+                        phase = "解析聊天与嵌套转发引用";
+                        res = QqParser.parse(plain, id.uin, id.uid);
+                        if (id.uin.isEmpty() && res.profile != null) {
+                            String recovered = res.profile.optString("uin", "");
+                            if (!recovered.isEmpty()) id.uin = recovered;
+                        }
+                        int nested = res.nestedInlineResolved + res.nestedResidResolved + res.nestedPreviewResolved;
+                        log("解析完成: " + res.chats.size() + " 个含媒体会话" + (nested > 0 ? ("，还原嵌套转发 " + nested + " 条") : ""));
+                    } catch (Throwable dt) {
+                        if (isNoSpaceError(dt)) {
+                            deleteTree(plain); deleteTree(dbDir);
+                            lowSpaceMode = true;
+                            lowSpaceReason = "解密聊天库过程中设备空间耗尽（当前可用 " + fmtSize(work.getUsableSpace()) + "，聊天库 " + fmtSize(needDbBytes) + "）；已自动切换为低空间直扫模式，请先清理大文件或视频腾出空间后再重新扫描。";
+                            log("解密触发 ENOSPC，回退到低空间直扫模式");
+                            res = null;
+                        } else {
+                            throw dt;
+                        }
+                    } finally {
                         deleteTree(plain); deleteTree(dbDir);
-                        lowSpaceMode = true;
-                        lowSpaceReason = "解密聊天库过程中设备空间耗尽（当前可用 " + fmtSize(work.getUsableSpace()) + "，聊天库 " + fmtSize(needDbBytes) + "）；已自动切换为低空间直扫模式，请先清理大文件或视频腾出空间后再重新扫描。";
-                        log("解密触发 ENOSPC，回退到低空间直扫模式");
-                        res = null;
-                    } else {
-                        throw dt;
                     }
-                } finally {
-                    // Delete decrypted DBs immediately after parsing to release space BEFORE indexing!
-                    deleteTree(plain); deleteTree(dbDir);
                 }
             }
 
@@ -827,55 +852,44 @@ final class CacheScanner {
             byRel.put(f.rel, f);
             if (f.area.startsWith("chat")) byFolderName.put(f.area + "/" + f.name, f);
         }
-        JSONArray full = (res == null || res.fullGroups == null) ? new JSONArray() : res.fullGroups;
         List<JSONObject> chats = new ArrayList<JSONObject>();
         Map<String, Set<String>> chatFiles = new LinkedHashMap<String, Set<String>>();
 
-        for (int ci = 0; ci < full.length(); ci++) {
-            JSONObject g = full.optJSONObject(ci); if (g == null) continue;
-            String gid = g.optString("id", ""); if (gid.isEmpty()) continue;
-            String type = g.optString("chatType", "group");
-            if (!"c2c".equals(type)) type = "group";
-            String name = g.optString("name", "").trim();
-            String peerUin = g.optString("peerUin", "");
-            if (name.isEmpty()) name = "c2c".equals(type) ? (peerUin.isEmpty() ? gid : peerUin) : gid;
-            Set<String> images = new LinkedHashSet<String>(), videos = new LinkedHashSet<String>();
-            JSONArray msgs = g.optJSONArray("messages");
-            if (msgs != null) for (int i = 0; i < msgs.length(); i++) {
-                JSONObject m = msgs.optJSONObject(i); if (m != null) collectRefs(m.optJSONArray("segments"), images, videos);
-            }
-            Set<String> fileIds = new LinkedHashSet<String>();
-            for (String m : images) {
-                String up = m.toUpperCase(Locale.US);
-                for (String folder : new String[]{"chatraw", "chatimg", "chatthumb"}) {
-                    Inv f = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, up));
-                    if (f == null) f = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, m));
-                    if (f != null) { f.md5 = m; addOwner(f, gid, fileIds); }
+        if (res != null && res.chats != null) {
+            for (QqParser.ChatRefs cr : res.chats) {
+                if (cr == null || cr.id == null || cr.id.isEmpty()) continue;
+                String type = "c2c".equals(cr.chatType) ? "c2c" : "group";
+                String name = cr.name == null ? "" : cr.name.trim();
+                String peerUin = cr.peerUin == null ? "" : cr.peerUin;
+                if (name.isEmpty()) name = "c2c".equals(type) ? (peerUin.isEmpty() ? cr.id : peerUin) : cr.id;
+                Set<String> fileIds = new LinkedHashSet<String>();
+                for (String m : cr.images) {
+                    String up = m.toUpperCase(Locale.US);
+                    for (String folder : new String[]{"chatraw", "chatimg", "chatthumb"}) {
+                        Inv f = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, up));
+                        if (f == null) f = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, m));
+                        if (f != null) { f.md5 = m; addOwner(f, cr.id, fileIds); }
+                    }
                 }
-            }
-            for (String m : videos) {
-                String[] rels = {
-                    "shortvideo/" + m + "/" + m + ".mp4",
-                    "shortvideo/thumbs/" + m + "_0.png",
-                    "shortvideo/thumbs/" + m + "_0.jpg"
-                };
-                for (String rel : rels) {
-                    Inv f = byRel.get(rel);
-                    if (f != null) { if (f.md5.isEmpty()) f.md5 = m; addOwner(f, gid, fileIds); }
+                for (String m : cr.videos) {
+                    String[] rels = {
+                        "shortvideo/" + m + "/" + m + ".mp4",
+                        "shortvideo/thumbs/" + m + "_0.png",
+                        "shortvideo/thumbs/" + m + "_0.jpg"
+                    };
+                    for (String rel : rels) {
+                        Inv f = byRel.get(rel);
+                        if (f != null) { if (f.md5.isEmpty()) f.md5 = m; addOwner(f, cr.id, fileIds); }
+                    }
                 }
+                if (fileIds.isEmpty()) continue;
+                JSONObject co = new JSONObject();
+                co.put("id", cr.id); co.put("type", type); co.put("name", name);
+                if (!peerUin.isEmpty()) co.put("peerUin", peerUin);
+                co.put("memberCount", cr.memberCount);
+                co.put("fileIds", new JSONArray(fileIds));
+                chatFiles.put(cr.id, fileIds); chats.add(co);
             }
-            if (fileIds.isEmpty()) continue;
-            JSONObject co = new JSONObject();
-            co.put("id", gid); co.put("type", type); co.put("name", name);
-            if (!peerUin.isEmpty()) co.put("peerUin", peerUin);
-            int mcnt = g.optInt("memberCount", 0);
-            if (mcnt == 0) {
-                JSONArray mems = g.optJSONArray("members");
-                if (mems != null) mcnt = mems.length();
-            }
-            co.put("memberCount", mcnt);
-            co.put("fileIds", new JSONArray(fileIds));
-            chatFiles.put(gid, fileIds); chats.add(co);
         }
 
         for (Inv f : invs) {
@@ -977,15 +991,19 @@ final class CacheScanner {
         JSONObject fm = new JSONObject();
         for (Inv f : invs) {
             JSONObject fo = new JSONObject();
-            fo.put("rel", f.rel); fo.put("path", f.path); fo.put("name", f.name);
+            // Compact schema (path/name/area/kind derived from root + rel + quality to halve JSON size on 100k+ caches)
+            fo.put("rel", f.rel);
+            fo.put("quality", f.quality);
+            fo.put("size", f.size);
+            fo.put("mtime", f.mtime);
             if (!f.origName.isEmpty()) fo.put("origName", f.origName);
             if (f.w > 0 && f.h > 0) { fo.put("w", f.w); fo.put("h", f.h); }
             if (f.duration > 0) fo.put("duration", f.duration);
-            fo.put("area", f.area); fo.put("kind", f.kind); fo.put("quality", f.quality);
-            fo.put("size", f.size); fo.put("mtime", f.mtime);
             if (!f.md5.isEmpty()) fo.put("md5", f.md5);
-            JSONArray chs = new JSONArray(); for (String c : f.chats) chs.put(c);
-            fo.put("chats", chs);
+            if (!f.chats.isEmpty()) {
+                JSONArray chs = new JSONArray(); for (String c : f.chats) chs.put(c);
+                fo.put("chats", chs);
+            }
             if (!f.preview.isEmpty()) fo.put("preview", f.preview);
             if (!f.fullPreview.isEmpty() && !f.fullPreview.equals(f.preview)) fo.put("fullPreview", f.fullPreview);
             fm.put(f.id, fo);
@@ -1040,7 +1058,7 @@ final class CacheScanner {
             boolean pvBroken = !pv.isEmpty() && !files.has(pv);
             boolean fpvBroken = !fpv.isEmpty() && !files.has(fpv);
             if (pvBroken || fpvBroken) {
-                String kind = fo.optString("kind", "");
+                String kind = fileKind(fo);
                 String md5 = fo.optString("md5", "");
                 Map<String, String> qm = md5.isEmpty() ? null : byMd5.get(md5);
                 if ("image".equals(kind)) {
@@ -1118,7 +1136,7 @@ final class CacheScanner {
             String fid = ids.optString(i, "");
             JSONObject fo = files.optJSONObject(fid);
             if (fo == null) continue;
-            String p = fo.optString("path", "");
+            String p = filePath(idxRoot, fo);
             if (p.isEmpty() || p.indexOf('\n') >= 0 || p.indexOf('\0') >= 0) continue;
             if (!p.startsWith(idxRoot + "/")) continue;
             if (p.contains("/../") || p.endsWith("/..")) continue;
