@@ -52,7 +52,7 @@ const state = {
   batchMode: false, selectedChats: new Set(),
   view: 'home', detailKind: 'chat', chatId: null, chat: null, smartKey: null,
   mode: 'month', qualityFilter: 'all', itemView: LS.get('itemView', 'grid'),
-  selected: new Set(), groupOpen: {}, groupLimit: {}, renderedGroups: [],
+  selected: new Set(), groupOpen: {}, groupLimit: {}, groupAutoSel: {}, renderedGroups: [],
   scanning: false, polling: false, status: null, scanError: '',
   previewIds: [], previewIdx: -1, previewOpen: false, dialogOpen: false,
   dialogPayload: null,
@@ -285,7 +285,7 @@ function applyIndex(idx, keepDetailUI) {
       const c = state.chatById[state.chatId];
       if (c) {
         state.chat = c;
-        if (!keepDetailUI) { state.groupOpen = {}; state.groupLimit = {}; }
+        if (!keepDetailUI) { state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {}; }
         renderDetail();
       } else {
         toast('该聊天的缓存已全部清理');
@@ -294,7 +294,7 @@ function applyIndex(idx, keepDetailUI) {
     } else {
       const sd = getSmartDef(state.smartKey);
       if (sd && sd.files.length) {
-        if (!keepDetailUI) { state.groupOpen = {}; state.groupLimit = {}; }
+        if (!keepDetailUI) { state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {}; }
         renderDetail();
       } else {
         toast('该分类下的缓存已全部清理');
@@ -471,7 +471,7 @@ function openChat(id) {
   state.batchMode = false; state.selectedChats.clear();
   state.view = 'detail'; state.detailKind = 'chat'; state.chatId = id; state.chat = chat; state.smartKey = null;
   state.mode = 'month'; state.qualityFilter = 'all';
-  state.selected = new Set(); state.groupOpen = {}; state.groupLimit = {};
+  state.selected = new Set(); state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
   enterDetailView(chat.name || chat.id);
 }
 
@@ -480,7 +480,7 @@ function openSmart(key) {
   state.batchMode = false; state.selectedChats.clear();
   state.view = 'detail'; state.detailKind = 'smart'; state.chatId = null; state.chat = null; state.smartKey = key;
   state.mode = sd.defaultMode || 'chat'; state.qualityFilter = 'all';
-  state.selected = new Set(); state.groupOpen = {}; state.groupLimit = {};
+  state.selected = new Set(); state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
   enterDetailView(sd.title);
 }
 
@@ -500,7 +500,7 @@ function enterDetailView(subtitle) {
 function goHome() {
   closePreview(); closeDialog();
   state.view = 'home'; state.chatId = null; state.chat = null; state.smartKey = null;
-  state.selected.clear(); state.renderedGroups = [];
+  state.selected.clear(); state.groupAutoSel = {}; state.renderedGroups = [];
   document.body.dataset.view = 'home';
   $('#detail-view').classList.add('hidden');
   $('#home-view').classList.remove('hidden');
@@ -616,19 +616,25 @@ function currentGroups() {
   return groups;
 }
 
+function groupDefLimit() { return state.itemView === 'grid' ? 24 : 20; }
+function groupStepLimit() { return state.itemView === 'grid' ? 36 : 30; }
+
 function groupHtml(g) {
   const selCount = g.files.reduce((n, f) => n + (state.selected.has(f.id) ? 1 : 0), 0);
   const all = selCount === g.files.length, some = selCount > 0 && !all;
   const open = state.groupOpen[g.key] !== false;
   const isGrid = state.itemView === 'grid';
-  const defLimit = isGrid ? 24 : 20;
+  const defLimit = groupDefLimit();
   const limit = state.groupLimit[g.key] || defLimit;
   const shown = open ? g.files.slice(0, limit) : [];
   const total = g.files.reduce((n, f) => n + (f.size || 0), 0);
-  const bodyInner = isGrid ? `<div class="grid-wrap">${shown.map(tileHtml).join('')}</div>` : shown.map(itemHtml).join('');
+  const autoOn = !!state.groupAutoSel[g.key];
+  const showVisBtn = g.files.length > defLimit || autoOn;
+  const bodyInner = isGrid ? `<div class="grid-wrap">${shown.map(tileHtml).join('')}</div>` : `<div class="list-wrap">${shown.map(itemHtml).join('')}</div>`;
   return `<section class="group ${open ? 'open' : ''}" data-group="${esc(g.key)}">
     <div class="group-head">
-      <button class="check ${all ? 'on' : (some ? 'partial' : '')}" data-group-check="${esc(g.key)}" aria-label="选择 ${esc(g.label)}" aria-checked="${all ? 'true' : (some ? 'mixed' : 'false')}"></button>
+      <button class="check ${all ? 'on' : (some ? 'partial' : '')}" data-group-check="${esc(g.key)}" aria-label="整组全选 ${esc(g.label)}" aria-checked="${all ? 'true' : (some ? 'mixed' : 'false')}"></button>
+      ${showVisBtn ? `<button class="vis-sel-btn ${autoOn ? 'on' : ''}" data-vis-check="${esc(g.key)}" type="button" title="只全选当前已显示项；点显示更多时自动全选新展开项">${autoOn ? '已显全选 ✓' : '仅选已显'}</button>` : ''}
       <button class="group-toggle" data-group-toggle="${esc(g.key)}">
         <span class="group-title"><b>${esc(g.label)}</b><small>${g.files.length} 项 · ${fmtBytes(total)}${selCount ? ` · 已选 ${selCount}` : ''}</small></span>
         <span class="group-chevron">${ICON_CHEVRON}</span>
@@ -639,6 +645,71 @@ function groupHtml(g) {
       ${open && g.files.length > limit ? `<button class="group-more" data-more="${esc(g.key)}">显示更多（剩余 ${g.files.length - limit} 项）</button>` : ''}
     </div>
   </section>`;
+}
+
+function toggleGroupOpenInPlace(key) {
+  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
+  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`);
+  if (!sec) { renderGroups(); return; }
+  const nextOpen = state.groupOpen[key] === false;
+  state.groupOpen[key] = nextOpen;
+  sec.classList.toggle('open', nextOpen);
+  const body = sec.querySelector('.group-body');
+  if (!body) return;
+  body.classList.toggle('hidden', !nextOpen);
+  if (nextOpen) {
+    const isGrid = state.itemView === 'grid';
+    const wrap = body.querySelector(isGrid ? '.grid-wrap' : '.list-wrap');
+    if (wrap && !wrap.children.length) {
+      const limit = state.groupLimit[key] || groupDefLimit();
+      const shown = g.files.slice(0, limit);
+      wrap.innerHTML = shown.map(isGrid ? tileHtml : itemHtml).join('');
+      const oldMore = body.querySelector('[data-more]');
+      if (oldMore) oldMore.remove();
+      if (g.files.length > limit) {
+        body.insertAdjacentHTML('beforeend', `<button class="group-more" data-more="${esc(g.key)}">显示更多（剩余 ${g.files.length - limit} 项）</button>`);
+      }
+    }
+  }
+}
+
+function appendGroupMoreInPlace(key) {
+  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
+  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`);
+  if (!sec) { renderGroups(); return; }
+  const prevLimit = state.groupLimit[key] || groupDefLimit();
+  const nextLimit = Math.min(g.files.length, prevLimit + groupStepLimit());
+  state.groupLimit[key] = nextLimit;
+  const newlyShown = g.files.slice(prevLimit, nextLimit);
+  if (state.groupAutoSel[key]) {
+    for (const f of newlyShown) state.selected.add(f.id);
+  }
+  const isGrid = state.itemView === 'grid';
+  const wrap = sec.querySelector(isGrid ? '.grid-wrap' : '.list-wrap');
+  if (wrap && newlyShown.length) {
+    wrap.insertAdjacentHTML('beforeend', newlyShown.map(isGrid ? tileHtml : itemHtml).join(''));
+  }
+  const moreBtn = sec.querySelector('[data-more]');
+  if (moreBtn) {
+    const rem = g.files.length - nextLimit;
+    if (rem > 0) moreBtn.textContent = `显示更多（剩余 ${rem} 项）`;
+    else moreBtn.remove();
+  }
+  updateSelectionUI();
+}
+
+function toggleGroupVisible(key) {
+  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
+  const nextOn = !state.groupAutoSel[key];
+  state.groupAutoSel[key] = nextOn;
+  if (nextOn && state.groupOpen[key] === false) toggleGroupOpenInPlace(key);
+  const limit = state.groupLimit[key] || groupDefLimit();
+  const visible = g.files.slice(0, limit);
+  for (const f of visible) {
+    if (nextOn) state.selected.add(f.id);
+    else state.selected.delete(f.id);
+  }
+  updateSelectionUI();
 }
 
 function previewUrlFor(f, full) {
@@ -745,6 +816,12 @@ function updateSelectionUI() {
     const all = selCount === g.files.length, some = selCount > 0 && !all;
     const c = el.querySelector('[data-group-check]');
     if (c) { c.classList.toggle('on', all); c.classList.toggle('partial', some); c.setAttribute('aria-checked', all ? 'true' : (some ? 'mixed' : 'false')); }
+    const vb = el.querySelector('[data-vis-check]');
+    if (vb) {
+      const on = !!state.groupAutoSel[g.key];
+      vb.classList.toggle('on', on);
+      vb.textContent = on ? '已显全选 ✓' : '仅选已显';
+    }
     const sm = el.querySelector('.group-title small');
     if (sm) {
       const total = g.files.reduce((n, f) => n + (f.size || 0), 0);
@@ -764,11 +841,13 @@ function toggleItem(id) {
 }
 function toggleGroup(key) {
   const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
+  state.groupAutoSel[key] = false;
   const all = g.files.every((f) => state.selected.has(f.id));
   for (const f of g.files) { if (all) state.selected.delete(f.id); else state.selected.add(f.id); }
   updateSelectionUI();
 }
 function toggleAll() {
+  state.groupAutoSel = {};
   const visIds = state.renderedGroups.flatMap((g) => g.files.map((f) => f.id));
   const all = visIds.length > 0 && visIds.every((id) => state.selected.has(id));
   for (const id of visIds) { if (all) state.selected.delete(id); else state.selected.add(id); }
@@ -855,6 +934,7 @@ function openPreview(id) {
 function closePreview() {
   if (!state.previewOpen && $('#preview').classList.contains('hidden')) return;
   stopPreviewVideo();
+  fetch('/api/preview-cleanup', { method: 'POST' }).catch(() => {});
   state.previewOpen = false;
   $('#preview').classList.add('hidden');
   $('#preview-img').removeAttribute('src');
@@ -1167,6 +1247,7 @@ async function confirmDelete() {
     const r = await apiPost('/api/delete', { ids });
     if (!r || !r.ok) throw new Error((r && r.error) || '清理失败');
     state.selected.clear();
+    state.groupAutoSel = {};
     state.selectedChats.clear();
     state.batchMode = false;
     if (r.index) {
@@ -1239,13 +1320,13 @@ function bindEvents() {
 
   $('#group-mode').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-mode]'); if (!b || state.mode === b.dataset.mode) return;
-    state.mode = b.dataset.mode; state.groupOpen = {}; state.groupLimit = {};
+    state.mode = b.dataset.mode; state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
     $$('#group-mode button').forEach((x) => x.classList.toggle('active', x === b));
     renderGroups();
   });
   $('#quality-chips').addEventListener('click', (e) => {
     const c = e.target.closest('[data-q]'); if (!c || state.qualityFilter === c.dataset.q) return;
-    state.qualityFilter = c.dataset.q; state.groupOpen = {}; state.groupLimit = {};
+    state.qualityFilter = c.dataset.q; state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
     $$('#quality-chips .chip').forEach((x) => x.classList.toggle('active', x === c));
     renderGroups();
   });
@@ -1259,10 +1340,12 @@ function bindEvents() {
   $('#groups').addEventListener('click', (e) => {
     const gc = e.target.closest('[data-group-check]');
     if (gc) { e.stopPropagation(); toggleGroup(gc.dataset.groupCheck); return; }
+    const vc = e.target.closest('[data-vis-check]');
+    if (vc) { e.stopPropagation(); toggleGroupVisible(vc.dataset.visCheck); return; }
     const gt = e.target.closest('[data-group-toggle]');
-    if (gt) { const k = gt.dataset.groupToggle; state.groupOpen[k] = state.groupOpen[k] === false; renderGroups(); return; }
+    if (gt) { toggleGroupOpenInPlace(gt.dataset.groupToggle); return; }
     const more = e.target.closest('[data-more]');
-    if (more) { const k = more.dataset.more; const step = state.itemView === 'grid' ? 36 : 30; state.groupLimit[k] = (state.groupLimit[k] || (state.itemView === 'grid' ? 24 : 20)) + step; renderGroups(); return; }
+    if (more) { appendGroupMoreInPlace(more.dataset.more); return; }
     const itog = e.target.closest('[data-item-toggle]');
     if (itog) { e.stopPropagation(); toggleItem(itog.dataset.itemToggle); return; }
     const thumb = e.target.closest('[data-thumb]');
@@ -1272,7 +1355,7 @@ function bindEvents() {
   });
 
   $('#select-all-btn').addEventListener('click', toggleAll);
-  $('#clear-sel-btn').addEventListener('click', () => { state.selected.clear(); updateSelectionUI(); });
+  $('#clear-sel-btn').addEventListener('click', () => { state.selected.clear(); state.groupAutoSel = {}; updateSelectionUI(); });
   $('#sel-delete-btn').addEventListener('click', openDeleteDialog);
 
   $('#dialog').addEventListener('click', async (e) => {
@@ -1349,10 +1432,18 @@ function bindEvents() {
     if (!f || f.kind !== 'video') return;
     $('#preview-img').style.display = 'none';
     $('#preview-play-btn').classList.add('hidden');
+    $('#preview-loader').classList.remove('hidden');
     const v = $('#preview-video');
+    v.onloadeddata = () => { $('#preview-loader').classList.add('hidden'); };
+    v.onerror = () => {
+      $('#preview-loader').classList.add('hidden');
+      stopPreviewVideo();
+      $('#preview-play-btn').classList.remove('hidden');
+      toast('视频播放失败（可能编码不支持或缓存损坏）', 3200);
+    };
     v.src = `/api/video?id=${encodeURIComponent(f.id)}&v=${f.mtime || 0}`;
     v.classList.remove('hidden');
-    v.play().catch(() => {});
+    v.play().catch(() => { $('#preview-loader').classList.add('hidden'); });
   });
 
   document.addEventListener('keydown', (e) => {

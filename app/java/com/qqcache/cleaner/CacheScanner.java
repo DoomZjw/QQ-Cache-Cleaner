@@ -99,6 +99,42 @@ final class CacheScanner {
     static File debugDir(Context ctx) { return new File(workDir(ctx), "debug"); }
     static File indexFile(Context ctx) { return new File(workDir(ctx), "index.json"); }
     static File logFile(Context ctx) { return new File(workDir(ctx), "last-scan.log"); }
+    static File previewVideoFile(Context ctx) { return new File(workDir(ctx), "preview-video.mp4"); }
+    private static volatile String previewVideoSrc = "";
+
+    static synchronized void clearPreviewVideo(Context ctx) {
+        previewVideoSrc = "";
+        try { previewVideoFile(ctx).delete(); } catch (Exception ignored) {}
+    }
+
+    /** Stage a single clicked MP4 into a reusable temp file so LocalServer can serve true HTTP 206 Range requests. */
+    static synchronized File preparePreviewVideo(Context ctx, String path, long expectedSize) throws Exception {
+        File out = previewVideoFile(ctx);
+        if (path.equals(previewVideoSrc) && out.isFile() && out.length() > 0) return out;
+        out.delete();
+        previewVideoSrc = "";
+        File work = workDir(ctx); work.mkdirs();
+        long usable = work.getUsableSpace();
+        if (expectedSize > 200L * 1024 * 1024) throw new RuntimeException("视频超过 200 MB，暂不支持内置播放");
+        if (expectedSize > 0 && usable < expectedSize + 32L * 1024 * 1024) throw new RuntimeException("剩余空间不足，无法缓冲该视频");
+        java.lang.Process p = startRootCmd("cat -- " + shEscape(path));
+        try (InputStream in = p.getInputStream(); FileOutputStream fo = new FileOutputStream(out)) {
+            byte[] b = new byte[65536]; int n;
+            while ((n = in.read(b)) > 0) fo.write(b, 0, n);
+        } catch (Exception e) {
+            out.delete();
+            throw e;
+        } finally {
+            try { p.destroy(); } catch (Exception ignored) {}
+        }
+        int code = p.waitFor();
+        if (code != 0 || !out.isFile() || out.length() == 0) {
+            out.delete();
+            throw new RuntimeException("读取视频失败(" + code + ")");
+        }
+        previewVideoSrc = path;
+        return out;
+    }
 
     static void log(String s) {
         long el = T0 > 0 ? System.currentTimeMillis() - T0 : 0;
@@ -535,6 +571,7 @@ final class CacheScanner {
         lastError = null; LOG.clear(); T0 = System.currentTimeMillis(); phase = fastCacheOnly ? "极速直扫 QQ 缓存" : "检测 QQ 账号与存储空间";
         DEBUG_LOG = debugEnabled(ctx);
         clearPreviewCache();
+        clearPreviewVideo(ctx);
         File work = workDir(ctx);
         File dbDir = new File(work, "db"), uidMeta = new File(work, "uid_meta"), plain = new File(work, "plain"), scripts = new File(work, "scripts");
         try {
@@ -729,7 +766,17 @@ final class CacheScanner {
                     + "echo \"INVENTORY_ROOT|$MEDIA\"\n"
                     + "for d in \"$MEDIA/chatpic/chatraw\" \"$MEDIA/chatpic/chatimg\" \"$MEDIA/chatpic/chatthumb\" \"$MEDIA/shortvideo\"; do\n"
                     + "  [ -d \"$d\" ] || continue\n"
-                    + "  find \"$d\" -type f -exec stat -c '%s|%Y|%n' {} + 2>/dev/null\n"
+                    + "  find \"$d\" -type f 2>/dev/null | {\n"
+                    + "    set --\n"
+                    + "    while IFS= read -r f; do\n"
+                    + "      set -- \"$@\" \"$f\"\n"
+                    + "      if [ \"$#\" -ge 200 ]; then\n"
+                    + "        stat -c '%s|%Y|%n' -- \"$@\" 2>/dev/null\n"
+                    + "        set --\n"
+                    + "      fi\n"
+                    + "    done\n"
+                    + "    [ \"$#\" -gt 0 ] && stat -c '%s|%Y|%n' -- \"$@\" 2>/dev/null\n"
+                    + "  }\n"
                     + "done\n"
                     + "echo INVENTORY_DONE\n";
             writeText(sh2, s2);
@@ -748,7 +795,14 @@ final class CacheScanner {
 
             phase = "整理聊天缓存分类";
             List<Inv> invs = parseInventory(out2, resolvedRoot);
-            log("扫描到 " + invs.size() + " 个缓存文件");
+            long bRaw = 0, bImg = 0, bThumb = 0, bVid = 0;
+            for (Inv f : invs) {
+                if ("raw".equals(f.quality)) bRaw += f.size;
+                else if ("img".equals(f.quality)) bImg += f.size;
+                else if ("thumb".equals(f.quality)) bThumb += f.size;
+                else bVid += f.size;
+            }
+            log("扫描到 " + invs.size() + " 个缓存文件 (raw=" + fmtSize(bRaw) + ", img=" + fmtSize(bImg) + ", thumb=" + fmtSize(bThumb) + ", video=" + fmtSize(bVid) + ")");
             JSONObject idx = buildIndex(res, id, allIds, invs, resolvedRoot, lowSpaceMode, lowSpaceReason);
             writeText(indexFile(ctx), idx.toString());
             INDEX = idx;
@@ -1191,6 +1245,7 @@ final class CacheScanner {
         if (!out.contains("DELETE_DONE")) throw new RuntimeException("删除脚本未正常结束: " + out.trim());
 
         clearPreviewCache();
+        clearPreviewVideo(ctx);
         if (!removedIds.isEmpty()) {
             pruneIndex(idx, removedIds);
             writeText(indexFile(ctx), idx.toString());

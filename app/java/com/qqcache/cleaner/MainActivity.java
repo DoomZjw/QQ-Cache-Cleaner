@@ -178,6 +178,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        CacheScanner.clearPreviewVideo(this);
         if (server != null) server.stop();
         super.onDestroy();
     }
