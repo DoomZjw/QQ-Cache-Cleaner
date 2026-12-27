@@ -81,6 +81,10 @@ final class SqlCipherDecrypt {
         SecretKeySpec aesSpec;
         Mac hmacSha1;
         Cipher aesCipher;
+        int zeroPages = 0;
+        int lockBypassPages = 0;
+        final StringBuilder notes = new StringBuilder();
+        int walFramesApplied = 0;
     }
 
     static Keys deriveKeys(byte[] pass, byte[] salt) throws Exception {
@@ -105,6 +109,7 @@ final class SqlCipherDecrypt {
 
     static void decryptPage(byte[] raw, int pgno, Keys k, byte[] outPage, byte[] pgBuf) throws Exception {
         if (pgno > 1 && isAllZero(raw)) {
+            k.zeroPages++;
             Arrays.fill(outPage, (byte) 0);
             return;
         }
@@ -121,6 +126,8 @@ final class SqlCipherDecrypt {
         for (int i = 0; i < HMAC; i++) diff |= (calc[i] ^ raw[macOff + i]);
         if (diff != 0) {
             if (pgno == LOCK_PAGE_QQ || pgno == LOCK_PAGE_STD) {
+                k.lockBypassPages++;
+                if (k.notes.length() < 120) k.notes.append("bypass#").append(pgno).append(' ');
                 Arrays.fill(outPage, (byte) 0);
                 return;
             }
@@ -229,6 +236,7 @@ final class SqlCipherDecrypt {
                     decryptPage(pageIn, pgno, keys, pageOut, pgBuf);
                     out.seek((long) (pgno - 1) * PAGE);
                     out.write(pageOut);
+                    keys.walFramesApplied++;
                 }
                 out.setLength((long) committedPages * PAGE);
                 if (committedPages > 0) {

@@ -2,6 +2,7 @@ package com.qqcache.cleaner;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteStatement;
 import android.os.Process;
@@ -267,6 +268,10 @@ final class CacheScanner {
             if (!err.isEmpty()) throw new RuntimeException("读取库失败(" + code + "): " + err);
         }
 
+        if (keys.zeroPages > 0 || keys.lockBypassPages > 0) {
+            log(label + " 解密特殊页: zero=" + keys.zeroPages + ", lockBypass=" + keys.lockBypassPages
+                    + (keys.notes.length() > 0 ? (" (" + keys.notes.toString().trim() + ")") : ""));
+        }
         if (walSize > 32 && remoteWal != null && !remoteWal.isEmpty()) {
             long usable = plainOut.getParentFile() != null ? plainOut.getParentFile().getUsableSpace() : 0;
             if (walSize <= 128L * 1024 * 1024 && usable > walSize + 32L * 1024 * 1024) {
@@ -278,10 +283,13 @@ final class CacheScanner {
                     try { wp.destroy(); } catch (Exception ignored) {}
                 }
                 wp.waitFor();
-                try { SqlCipherDecrypt.applyWal(tmpWal, plainOut, keys); }
+                try {
+                    SqlCipherDecrypt.applyWal(tmpWal, plainOut, keys);
+                    if (keys.walFramesApplied > 0) log(label + " 已合入 WAL " + keys.walFramesApplied + " 帧 (" + fmtSize(walSize) + ")");
+                }
                 finally { tmpWal.delete(); }
             } else {
-                dlog("跳过过大或空间不足的 WAL: " + fmtSize(walSize) + " (可用 " + fmtSize(usable) + ")");
+                log(label + " 跳过过大或空间不足的 WAL: " + fmtSize(walSize) + " (可用 " + fmtSize(usable) + ")");
             }
         }
     }
@@ -352,7 +360,8 @@ final class CacheScanner {
                 + "for d in " + shEscape(QQ_DB) + "/nt_qq_*; do\n"
                 + "  [ -d \"$d\" ] || continue\n"
                 + "  echo \"dir=$(basename \"$d\")\"\n"
-                + "  ls -la \"$d\" 2>/dev/null | head -40\n"
+                + "  ls -la \"$d\" 2>/dev/null | grep -E 'nt_msg|group_info|profile_info' || true\n"
+                + "  ls -la \"$d\" 2>/dev/null | head -25\n"
                 + "done\n"
                 + "echo '=== files/uid count ==='\n"
                 + "if [ -d " + shEscape(QQ_UID) + " ]; then ls -1A " + shEscape(QQ_UID) + " 2>/dev/null | wc -l; else echo MISSING; fi\n"
@@ -802,9 +811,9 @@ final class CacheScanner {
         SQLiteDatabase outDb = SQLiteDatabase.openOrCreateDatabase(tmpDbFile, null);
         boolean ok = false;
         try {
-            outDb.execSQL("PRAGMA synchronous=OFF");
-            outDb.execSQL("PRAGMA journal_mode=OFF");
-            outDb.execSQL("PRAGMA temp_store=FILE");
+            execPragma(outDb, "PRAGMA synchronous=OFF");
+            execPragma(outDb, "PRAGMA journal_mode=OFF");
+            execPragma(outDb, "PRAGMA temp_store=FILE");
             CacheStore.createSchema(outDb);
             outDb.beginTransaction();
 
@@ -1021,8 +1030,8 @@ final class CacheScanner {
             CacheStore.createIndexes(outDb);
             outDb.setTransactionSuccessful();
             outDb.endTransaction();
-            outDb.execSQL("PRAGMA journal_mode=DELETE");
-            outDb.execSQL("PRAGMA synchronous=NORMAL");
+            execPragma(outDb, "PRAGMA journal_mode=DELETE");
+            execPragma(outDb, "PRAGMA synchronous=NORMAL");
             ok = true;
             log("索引建立完成: " + chatStats.size() + " 个分类，共 " + fmtSize(totalBytes));
         } finally {
@@ -1036,6 +1045,17 @@ final class CacheScanner {
         long[] st = map.get(cid);
         if (st == null) { st = new long[]{0L, 0L, 0L}; map.put(cid, st); }
         st[0]++; st[1] += size; if (mtime > st[2]) st[2] = mtime;
+    }
+
+    private static void execPragma(SQLiteDatabase db, String sql) {
+        Cursor c = null;
+        try {
+            c = db.rawQuery(sql, null);
+            if (c != null) c.moveToFirst();
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) try { c.close(); } catch (Exception ignored) {}
+        }
     }
 
     private static void putMeta(SQLiteStatement st, String k, String v) {
