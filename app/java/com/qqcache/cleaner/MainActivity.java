@@ -1,6 +1,9 @@
 package com.qqcache.cleaner;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
@@ -15,11 +18,16 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 public final class MainActivity extends Activity {
-    private static final String PREFS = "qqcache_prefs";
+    private static final String PREFS = CacheScanner.PREFS;
     private static final String LIGHT_BG = "#f4f8f6";
     private static final String DARK_BG = "#101413";
+    private static final int REQ_DEBUG = 7201;
 
     private FrameLayout root;
     private WebView web;
@@ -27,6 +35,19 @@ public final class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        final Thread.UncaughtExceptionHandler prevCrash = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try {
+                if (CacheScanner.debugEnabled(MainActivity.this)) {
+                    java.io.StringWriter sw = new java.io.StringWriter();
+                    e.printStackTrace(new java.io.PrintWriter(sw));
+                    String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+                    CacheScanner.appendDebugLog(MainActivity.this, "crash.log", ts + " thread=" + t.getName() + "\n" + sw + "\n");
+                }
+            } catch (Exception ignored) {}
+            if (prevCrash != null) prevCrash.uncaughtException(t, e);
+        });
+
         Intent intent = getIntent();
         if (intent != null) {
             String testRoot = intent.getStringExtra("cacheRoot");
@@ -88,6 +109,46 @@ public final class MainActivity extends Activity {
         @JavascriptInterface public void setSystemBars(final boolean dark) {
             try { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("dark", dark).apply(); } catch (Exception ignored) {}
             runOnUiThread(() -> applySystemBars(dark));
+        }
+        @JavascriptInterface public void copyText(final String text) {
+            runOnUiThread(() -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("QQCache", text == null ? "" : text));
+                        Toast.makeText(MainActivity.this, "已复制到剪贴板", Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception e) { Toast.makeText(MainActivity.this, "复制失败", Toast.LENGTH_SHORT).show(); }
+            });
+        }
+        @JavascriptInterface public void exportDebugLog() {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("application/zip");
+                    String name = "qqcache-debug-" + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date()) + ".zip";
+                    i.putExtra(Intent.EXTRA_TITLE, name);
+                    startActivityForResult(i, REQ_DEBUG);
+                } catch (Exception e) { Toast.makeText(MainActivity.this, "无法打开保存对话框", Toast.LENGTH_SHORT).show(); }
+            });
+        }
+    }
+
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_DEBUG && res == RESULT_OK && data != null && data.getData() != null) {
+            final Uri uri = data.getData();
+            Toast.makeText(this, "正在打包诊断日志…", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    if (os == null) throw new RuntimeException("无法写入");
+                    DebugReport.write(MainActivity.this, os);
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "诊断日志已导出", Toast.LENGTH_SHORT).show());
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "导出失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                }
+            }, "qqcache-debug-export").start();
         }
     }
 

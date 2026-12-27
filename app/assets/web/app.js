@@ -56,7 +56,7 @@ const state = {
   scanning: false, polling: false, status: null, scanError: '',
   previewIds: [], previewIdx: -1, previewOpen: false, dialogOpen: false,
   dialogPayload: null,
-  dark: false, afterScanToast: '', toastTimer: null,
+  dark: false, debugLog: false, debugSummary: '', afterScanToast: '', toastTimer: null,
 };
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -328,9 +328,13 @@ function renderHero() {
   metaEl.textContent = `${Number(idx.totalFiles || 0).toLocaleString('zh-CN')} 个缓存文件 · ${chatsCount} 个聊天` + (other ? ` · 未归属 ${fmtBytes(other.totalBytes)}` : '');
   const account = idx.account || {};
   const accs = Array.isArray(idx.accounts) ? idx.accounts : [];
-  chip.classList.remove('hidden');
-  chip.classList.toggle('switchable', accs.length > 1);
-  chip.innerHTML = `<span>QQ ${esc(account.uin || '—')}${account.nickname ? ' · ' + esc(account.nickname) : ''}</span>` + (accs.length > 1 ? ' ▾' : '');
+  if (account.uin) {
+    chip.classList.remove('hidden');
+    chip.classList.toggle('switchable', accs.length > 1);
+    chip.innerHTML = `<span>QQ ${esc(account.uin)}${account.nickname ? ' · ' + esc(account.nickname) : ''}</span>` + (accs.length > 1 ? ' ▾' : '');
+  } else {
+    chip.classList.add('hidden');
+  }
   const sums = {}; let total = 0;
   for (const f of Object.values(state.files)) {
     const q = f.quality || 'other';
@@ -374,10 +378,16 @@ function renderSmartCards() {
 
 function renderHome() {
   renderHero();
+  const lsb = $('#low-space-banner');
+  const showLow = !!(state.index && state.index.lowSpace);
+  lsb.classList.toggle('hidden', !showLow);
+  if (showLow) $('#low-space-text').textContent = state.index.lowSpaceReason || '当前手机剩余空间不足以解密聊天库，已切换为免解密直扫模式。';
   renderSmartCards();
   const hasIdx = !!state.index;
   $('#chat-section-head').classList.toggle('hidden', !hasIdx);
   $('#chat-toolbar').classList.toggle('hidden', !hasIdx);
+  const headH2 = $('#chat-section-head h2');
+  if (headH2) headH2.textContent = showLow ? '按缓存类型清理' : '按聊天清理';
   const sortObj = SORT_MODES.find((m) => m.key === state.sort) || SORT_MODES[0];
   $('#sort-btn').textContent = sortObj.label;
   $('#batch-btn').textContent = state.batchMode ? '完成批量' : '批量管理';
@@ -1071,6 +1081,48 @@ function renderDeleteDialog() {
     <div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">取消</button><button class="btn danger" id="dialog-confirm" ${active.length ? '' : 'disabled'}>永久清理</button></div>`;
 }
 
+function updateDebugIndicator() {
+  const dot = $('#debug-dot');
+  if (dot) dot.classList.toggle('hidden', !state.debugLog);
+}
+
+async function openDebugDialog() {
+  $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>正在读取诊断信息…</p>`;
+  state.dialogOpen = true;
+  $('#dialog').classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  try {
+    const r = await apiGet('/api/debug');
+    state.debugLog = !!r.enabled;
+    state.debugSummary = r.summary || '';
+    updateDebugIndicator();
+    renderDebugDialog(false);
+  } catch (e) {
+    $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>读取失败：${esc(e.message || e)}</p><div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">关闭</button></div>`;
+  }
+}
+
+function renderDebugDialog(probing) {
+  const sum = state.debugSummary || '暂无日志，点击下方「采集环境信息」或先执行一次扫描。';
+  const canExport = !!(window.QQCacheBridge && window.QQCacheBridge.exportDebugLog);
+  $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3>
+    <p>用于定位扫描失败、空间不足或新版本 QQ 目录变动。仅记录版本、空间与目录占用及错误日志，不含聊天正文或密钥。</p>
+    <div class="debug-switch-row">
+      <div><b>开启调试日志</b><small>扫描时自动记录详细阶段、库大小与异常堆栈</small></div>
+      <button id="debug-toggle-sw" class="switch ${state.debugLog ? 'on' : ''}" type="button" role="switch" aria-checked="${state.debugLog ? 'true' : 'false'}"></button>
+    </div>
+    <div class="debug-btn-row">
+      <button class="btn ghost small" id="debug-probe-btn" ${probing ? 'disabled' : ''}>${probing ? '采集中…' : '采集环境与目录占用'}</button>
+      <button class="btn ghost small" id="debug-copy-btn">复制摘要</button>
+      ${canExport ? '<button class="btn filled small" id="debug-export-btn">导出 zip</button>' : ''}
+    </div>
+    <pre class="debug-pre" id="debug-pre">${esc(sum)}</pre>
+    <div class="dialog-actions">
+      <button class="text-btn" id="debug-clear-btn" style="margin-right:auto">清空历史日志</button>
+      <button class="btn ghost" id="dialog-cancel">关闭</button>
+    </div>`;
+}
+
 function openAccountDialog() {
   const accs = (state.index && Array.isArray(state.index.accounts)) ? state.index.accounts : [];
   if (accs.length <= 1) return;
@@ -1121,6 +1173,7 @@ async function confirmDelete() {
 
 /* ---------- events ---------- */
 function bindEvents() {
+  $('#debug-btn').addEventListener('click', openDebugDialog);
   $('#theme-btn').addEventListener('click', () => { const dark = !state.dark; LS.set('dark', dark); applyTheme(dark); });
   $('#scan-btn').addEventListener('click', () => { if (!state.scanning) startScan(); });
   $('#hero-scan-btn').addEventListener('click', () => { if (!state.scanning) startScan(); });
@@ -1211,9 +1264,52 @@ function bindEvents() {
   $('#clear-sel-btn').addEventListener('click', () => { state.selected.clear(); updateSelectionUI(); });
   $('#sel-delete-btn').addEventListener('click', openDeleteDialog);
 
-  $('#dialog').addEventListener('click', (e) => {
+  $('#dialog').addEventListener('click', async (e) => {
     if (e.target === $('#dialog') || e.target.closest('#dialog-cancel')) { closeDialog(); return; }
     if (e.target.closest('#dialog-confirm')) { confirmDelete(); return; }
+    if (e.target.closest('#debug-toggle-sw')) {
+      try {
+        const r = await apiPost('/api/debug', { enabled: !state.debugLog });
+        state.debugLog = !!r.enabled;
+        if (r.summary != null) state.debugSummary = r.summary;
+        updateDebugIndicator();
+        renderDebugDialog(false);
+        toast(state.debugLog ? '已开启调试日志' : '已关闭调试日志');
+      } catch (err) { toast('切换失败：' + (err.message || err)); }
+      return;
+    }
+    if (e.target.closest('#debug-probe-btn')) {
+      renderDebugDialog(true);
+      try {
+        const r = await apiPost('/api/debug', { action: 'probe' });
+        state.debugSummary = r.summary || '';
+        renderDebugDialog(false);
+        toast('已更新环境与目录占用信息');
+      } catch (err) {
+        renderDebugDialog(false);
+        toast('采集失败：' + (err.message || err));
+      }
+      return;
+    }
+    if (e.target.closest('#debug-copy-btn')) {
+      const txt = state.debugSummary || '';
+      if (window.QQCacheBridge && window.QQCacheBridge.copyText) window.QQCacheBridge.copyText(txt);
+      else if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => toast('已复制')).catch(() => toast('复制失败'));
+      return;
+    }
+    if (e.target.closest('#debug-export-btn')) {
+      if (window.QQCacheBridge && window.QQCacheBridge.exportDebugLog) window.QQCacheBridge.exportDebugLog();
+      return;
+    }
+    if (e.target.closest('#debug-clear-btn')) {
+      try {
+        const r = await apiPost('/api/debug', { action: 'clear' });
+        state.debugSummary = r.summary || '';
+        renderDebugDialog(false);
+        toast('历史调试日志已清空');
+      } catch (err) { toast('清空失败'); }
+      return;
+    }
     const acc = e.target.closest('[data-pick-uin]');
     if (acc) {
       const uin = acc.dataset.pickUin;
@@ -1274,6 +1370,18 @@ async function boot() {
   bindEvents();
   let st = null, idx = null;
   try { st = await apiGet('/api/status'); } catch (e) {}
+  if (st) {
+    state.debugLog = !!st.debugLog;
+    updateDebugIndicator();
+  }
+  window.addEventListener('error', (ev) => {
+    if (!state.debugLog) return;
+    fetch('/api/client-log', { method: 'POST', body: `JSERR: ${ev.message || ''} @${ev.filename || ''}:${ev.lineno || 0}` }).catch(() => {});
+  });
+  window.addEventListener('unhandledrejection', (ev) => {
+    if (!state.debugLog) return;
+    fetch('/api/client-log', { method: 'POST', body: `PROMISE: ${String(ev.reason || '')}` }).catch(() => {});
+  });
   if (st && st.running) {
     state.scanning = true;
     setScanBanner(st.phase || '正在扫描…', statusDetail(st));

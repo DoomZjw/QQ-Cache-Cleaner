@@ -29,6 +29,10 @@
       </div>
     </div>
     <div class="top-actions">
+      <button id="debug-btn" class="icon-btn" aria-label="调试与诊断日志" title="调试与诊断日志">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h8"/><path d="M12 2v4"/><rect x="6" y="6" width="12" height="13" rx="6"/><path d="M6 12H3M21 12h-3M6.5 8.5L4 7M17.5 8.5L20 7M6.5 16L4 17.5M17.5 16L20 17.5"/></svg>
+        <i id="debug-dot" class="debug-dot hidden"></i>
+      </button>
       <button id="theme-btn" class="icon-btn" aria-label="切换深色模式" title="切换深色模式">
         <svg class="ic-moon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         <svg class="ic-sun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v2.2M12 19.8V22M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2 12h2.2M19.8 12H22M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56"/></svg>
@@ -52,6 +56,11 @@
         <button id="hero-scan-btn" class="btn filled">扫描 QQ 缓存</button>
         <button id="account-chip" class="account-chip hidden" type="button"></button>
       </div>
+    </div>
+
+    <div id="low-space-banner" class="low-space-banner hidden" role="note">
+      <div class="lsb-head"><b>低空间应急模式</b><span>免解密直扫</span></div>
+      <p id="low-space-text"></p>
     </div>
 
     <section id="smart-section" class="smart-section hidden" aria-label="快捷专清">

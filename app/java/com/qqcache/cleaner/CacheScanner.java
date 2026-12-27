@@ -1,6 +1,7 @@
 package com.qqcache.cleaner;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Process;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -10,8 +11,10 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -28,8 +31,9 @@ import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Read-only QQ cache inventory + per-chat reference mapping + safe targeted delete. */
+/** Read-only QQ cache inventory + per-chat reference mapping + safe targeted delete + low-space fallback. */
 final class CacheScanner {
+    static final String PREFS = "qqcache_prefs";
     static final String QQ_DATA = "/data/user/0/com.tencent.mobileqq";
     static final String QQ_DB = QQ_DATA + "/databases/nt_db";
     static final String QQ_UID = QQ_DATA + "/files/uid";
@@ -44,12 +48,12 @@ final class CacheScanner {
     static final List<String> LOG = Collections.synchronizedList(new ArrayList<String>());
     static volatile long T0 = 0;
     static volatile JSONObject INDEX = null;
+    static volatile boolean DEBUG_LOG = false;
 
     private static final Pattern UID_TOKEN_RE = Pattern.compile("u_[A-Za-z0-9_-]{18,32}");
     private static final Pattern BEACON_PAIR_RE = Pattern.compile("\"home_uin\"\\s*:\\s*\"([0-9]{5,12})\"[^\\}]{0,120}\"uid\"\\s*:\\s*\"(u_[A-Za-z0-9_-]{18,32})\"");
     private static final Pattern UIN_UID_HASH_RE = Pattern.compile("([0-9]{5,12})###(u_[A-Za-z0-9_-]{18,32})");
 
-    // Limit concurrent root preview reads + small in-memory LRU (cleared on rescan/delete; never written to disk)
     private static final Semaphore PREVIEW_SEM = new Semaphore(4);
     private static final long PREVIEW_CACHE_MAX_BYTES = 18L * 1024 * 1024;
     private static final int PREVIEW_CACHE_MAX_ITEM = 4 * 1024 * 1024;
@@ -61,6 +65,23 @@ final class CacheScanner {
             PREVIEW_CACHE.clear();
             previewCacheBytes = 0;
         }
+    }
+
+    static boolean debugEnabled(Context ctx) {
+        try {
+            SharedPreferences sp = ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            boolean on = sp.getBoolean("debug_log", false);
+            DEBUG_LOG = on;
+            return on;
+        } catch (Exception e) { return DEBUG_LOG; }
+    }
+
+    static void setDebugEnabled(Context ctx, boolean on) {
+        DEBUG_LOG = on;
+        try {
+            ctx.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+               .edit().putBoolean("debug_log", on).apply();
+        } catch (Exception ignored) {}
     }
 
     static String activeRoot() {
@@ -75,13 +96,35 @@ final class CacheScanner {
     }
 
     static File workDir(Context ctx) { return new File(ctx.getFilesDir(), "cache-scan"); }
+    static File debugDir(Context ctx) { return new File(workDir(ctx), "debug"); }
     static File indexFile(Context ctx) { return new File(workDir(ctx), "index.json"); }
     static File logFile(Context ctx) { return new File(workDir(ctx), "last-scan.log"); }
 
     static void log(String s) {
         long el = T0 > 0 ? System.currentTimeMillis() - T0 : 0;
         LOG.add("[" + el + "ms] " + s);
-        if (LOG.size() > 300) LOG.remove(0);
+        if (LOG.size() > 400) LOG.remove(0);
+    }
+    static void dlog(String s) { if (DEBUG_LOG) log("[DEBUG] " + s); }
+
+    static void appendDebugLog(Context ctx, String relName, String text) {
+        try {
+            File f = new File(debugDir(ctx), relName);
+            File p = f.getParentFile(); if (p != null) p.mkdirs();
+            if (f.exists() && f.length() > 512 * 1024) {
+                byte[] old = readAll(f);
+                int keep = Math.min(old.length, 256 * 1024);
+                try (FileOutputStream fo = new FileOutputStream(f, false)) { fo.write(old, old.length - keep, keep); }
+            }
+            try (FileOutputStream fo = new FileOutputStream(f, true)) { fo.write(text.getBytes(StandardCharsets.UTF_8)); }
+        } catch (Exception ignored) {}
+    }
+
+    static String fmtSize(long b) {
+        if (b < 1024) return b + " B";
+        if (b < 1024L * 1024) return String.format(Locale.US, "%.1f KB", b / 1024.0);
+        if (b < 1024L * 1024 * 1024) return String.format(Locale.US, "%.1f MB", b / (1024.0 * 1024.0));
+        return String.format(Locale.US, "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
     }
 
     static String readText(File f) { try { return new String(readAll(f), StandardCharsets.UTF_8); } catch (Exception e) { return null; } }
@@ -134,6 +177,16 @@ final class CacheScanner {
         return out;
     }
 
+    static java.lang.Process startRootCmd(String cmd) throws Exception {
+        String[] cands = {"su", "/system/bin/su", "/system/xbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"};
+        Exception last = null;
+        for (String c : cands) {
+            try { return new ProcessBuilder(c, "-c", cmd).redirectErrorStream(false).start(); }
+            catch (java.io.IOException e) { last = e; }
+        }
+        throw new RuntimeException("找不到 su（请在 root 管理器里授权）: " + last);
+    }
+
     static String runRoot(String scriptPath, File workDir) {
         String cmd = "sh " + shEscape(scriptPath);
         String[] cands = {"su", "/system/bin/su", "/system/xbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"};
@@ -144,6 +197,51 @@ final class CacheScanner {
             catch (Exception e) { throw new RuntimeException(e.getMessage() == null ? e.toString() : e.getMessage()); }
         }
         throw new RuntimeException("找不到 su（请在 root 管理器里授权）: " + last);
+    }
+
+    /** Zero-copy streaming decrypt from a root-owned QQ database straight into plainOut (no encrypted DB copy on disk). */
+    static void rootDecryptDb(String remoteDb, String remoteWal, long walSize, File plainOut, File tmpWal, final String uidHash) throws Exception {
+        java.lang.Process p = startRootCmd("cat -- " + shEscape(remoteDb));
+        SqlCipherDecrypt.Keys keys;
+        ByteArrayOutputStream eb = new ByteArrayOutputStream();
+        Thread errDrainer = new Thread(() -> {
+            try (InputStream ein = p.getErrorStream()) {
+                byte[] b = new byte[1024]; int n;
+                while ((n = ein.read(b)) > 0 && eb.size() < 4096) eb.write(b, 0, n);
+            } catch (Exception ignored) {}
+        }, "qqcache-err");
+        errDrainer.setDaemon(true);
+        errDrainer.start();
+        try (InputStream in = p.getInputStream()) {
+            keys = SqlCipherDecrypt.decryptStream(in, plainOut, rand -> md5hex(uidHash + rand).getBytes(StandardCharsets.US_ASCII));
+        } finally {
+            try { p.destroy(); } catch (Exception ignored) {}
+        }
+        int code = p.waitFor();
+        try { errDrainer.join(500); } catch (Exception ignored) {}
+        if (code != 0) {
+            String err = new String(eb.toByteArray(), StandardCharsets.UTF_8).trim();
+            if (!err.isEmpty()) throw new RuntimeException("读取库失败(" + code + "): " + err);
+        }
+
+        // Optional WAL apply (only copy small WAL if enough free space; delete immediately after applying)
+        if (walSize > 32 && remoteWal != null && !remoteWal.isEmpty()) {
+            long usable = plainOut.getParentFile() != null ? plainOut.getParentFile().getUsableSpace() : 0;
+            if (walSize <= 128L * 1024 * 1024 && usable > walSize + 32L * 1024 * 1024) {
+                java.lang.Process wp = startRootCmd("cat -- " + shEscape(remoteWal));
+                try (InputStream win = wp.getInputStream(); FileOutputStream wout = new FileOutputStream(tmpWal)) {
+                    byte[] b = new byte[32768]; int n;
+                    while ((n = win.read(b)) > 0) wout.write(b, 0, n);
+                } finally {
+                    try { wp.destroy(); } catch (Exception ignored) {}
+                }
+                wp.waitFor();
+                try { SqlCipherDecrypt.applyWal(tmpWal, plainOut, keys); }
+                finally { tmpWal.delete(); }
+            } else {
+                dlog("跳过过大或空间不足的 WAL: " + fmtSize(walSize) + " (可用 " + fmtSize(usable) + ")");
+            }
+        }
     }
 
     /** Read a cache file as root for preview (bounded concurrency + in-memory LRU); never writes to app storage. */
@@ -158,45 +256,37 @@ final class CacheScanner {
                 byte[] hit = PREVIEW_CACHE.get(path);
                 if (hit != null) return hit;
             }
-            String cmd = "cat -- " + shEscape(path);
-            String[] cands = {"su", "/system/bin/su", "/system/xbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"};
-            Exception last = null;
-            for (String c : cands) {
-                java.lang.Process p;
-                try { p = new ProcessBuilder(c, "-c", cmd).redirectErrorStream(false).start(); }
-                catch (java.io.IOException e) { last = e; continue; }
-                ByteArrayOutputStream bo = new ByteArrayOutputStream();
-                try (InputStream in = p.getInputStream()) {
-                    byte[] b = new byte[32768]; int n;
-                    while ((n = in.read(b)) > 0) {
-                        bo.write(b, 0, n);
-                        if (bo.size() > 64 * 1024 * 1024) { p.destroy(); throw new RuntimeException("预览文件过大"); }
-                    }
+            java.lang.Process p = startRootCmd("cat -- " + shEscape(path));
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            try (InputStream in = p.getInputStream()) {
+                byte[] b = new byte[32768]; int n;
+                while ((n = in.read(b)) > 0) {
+                    bo.write(b, 0, n);
+                    if (bo.size() > 64 * 1024 * 1024) { p.destroy(); throw new RuntimeException("预览文件过大"); }
                 }
-                ByteArrayOutputStream eb = new ByteArrayOutputStream();
-                try (InputStream in = p.getErrorStream()) { byte[] b = new byte[1024]; int n; while ((n = in.read(b)) > 0) eb.write(b, 0, n); }
-                int code = p.waitFor();
-                if (code == 0) {
-                    byte[] data = bo.toByteArray();
-                    if (data.length > 0 && data.length <= PREVIEW_CACHE_MAX_ITEM) {
-                        synchronized (PREVIEW_CACHE) {
-                            byte[] prev = PREVIEW_CACHE.put(path, data);
-                            if (prev != null) previewCacheBytes -= prev.length;
-                            previewCacheBytes += data.length;
-                            Iterator<Map.Entry<String, byte[]>> it = PREVIEW_CACHE.entrySet().iterator();
-                            while (previewCacheBytes > PREVIEW_CACHE_MAX_BYTES && it.hasNext()) {
-                                Map.Entry<String, byte[]> old = it.next();
-                                previewCacheBytes -= old.getValue().length;
-                                it.remove();
-                            }
+            }
+            ByteArrayOutputStream eb = new ByteArrayOutputStream();
+            try (InputStream in = p.getErrorStream()) { byte[] b = new byte[1024]; int n; while ((n = in.read(b)) > 0) eb.write(b, 0, n); }
+            int code = p.waitFor();
+            if (code == 0) {
+                byte[] data = bo.toByteArray();
+                if (data.length > 0 && data.length <= PREVIEW_CACHE_MAX_ITEM) {
+                    synchronized (PREVIEW_CACHE) {
+                        byte[] prev = PREVIEW_CACHE.put(path, data);
+                        if (prev != null) previewCacheBytes -= prev.length;
+                        previewCacheBytes += data.length;
+                        Iterator<Map.Entry<String, byte[]>> it = PREVIEW_CACHE.entrySet().iterator();
+                        while (previewCacheBytes > PREVIEW_CACHE_MAX_BYTES && it.hasNext()) {
+                            Map.Entry<String, byte[]> old = it.next();
+                            previewCacheBytes -= old.getValue().length;
+                            it.remove();
                         }
                     }
-                    return data;
                 }
-                String err = new String(eb.toByteArray(), StandardCharsets.UTF_8);
-                throw new RuntimeException("读取失败(" + code + "): " + (err.length() > 240 ? err.substring(0, 240) : err));
+                return data;
             }
-            throw new RuntimeException("找不到 su: " + last);
+            String err = new String(eb.toByteArray(), StandardCharsets.UTF_8);
+            throw new RuntimeException("读取失败(" + code + "): " + (err.length() > 240 ? err.substring(0, 240) : err));
         } finally {
             PREVIEW_SEM.release();
         }
@@ -204,23 +294,62 @@ final class CacheScanner {
 
     /** Stream a cache file (e.g. MP4 video) directly from root cat to HTTP OutputStream without buffering in RAM. */
     static void rootStreamFile(String path, OutputStream out) throws Exception {
-        String cmd = "cat -- " + shEscape(path);
-        String[] cands = {"su", "/system/bin/su", "/system/xbin/su", "/data/adb/ksu/bin/su", "/data/adb/magisk/su"};
-        Exception last = null;
-        for (String c : cands) {
-            java.lang.Process p;
-            try { p = new ProcessBuilder(c, "-c", cmd).redirectErrorStream(false).start(); }
-            catch (java.io.IOException e) { last = e; continue; }
-            try (InputStream in = p.getInputStream()) {
-                byte[] b = new byte[32768]; int n;
-                while ((n = in.read(b)) > 0) out.write(b, 0, n);
-                out.flush();
-            } finally {
-                try { p.destroy(); } catch (Exception ignored) {}
-            }
-            return;
+        java.lang.Process p = startRootCmd("cat -- " + shEscape(path));
+        try (InputStream in = p.getInputStream()) {
+            byte[] b = new byte[32768]; int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+            out.flush();
+        } finally {
+            try { p.destroy(); } catch (Exception ignored) {}
         }
-        throw new RuntimeException("找不到 su: " + last);
+    }
+
+    /** Collect privacy-safe storage & directory breakdown (no chat contents, no keys) to diagnose blind spots. */
+    static String collectDiagnostics(Context ctx) {
+        StringBuilder sb = new StringBuilder();
+        File work = workDir(ctx);
+        work.mkdirs();
+        sb.append("time=").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append("\n");
+        sb.append("appFiles.usable=").append(fmtSize(work.getUsableSpace()))
+          .append(" total=").append(fmtSize(work.getTotalSpace())).append("\n");
+        File scripts = new File(work, "diag_scripts");
+        scripts.mkdirs();
+        File sh = new File(scripts, "diag.sh");
+        String root = activeRoot();
+        String s = "#!/system/bin/sh\n"
+                + "echo '=== df ==='\n"
+                + "df -h /data /sdcard 2>/dev/null || df /data 2>/dev/null || true\n"
+                + "echo '=== nt_db sizes ==='\n"
+                + "for d in " + shEscape(QQ_DB) + "/nt_qq_*; do\n"
+                + "  [ -d \"$d\" ] || continue\n"
+                + "  echo \"dir=$(basename \"$d\")\"\n"
+                + "  ls -la \"$d\" 2>/dev/null | head -40\n"
+                + "done\n"
+                + "echo '=== files/uid count ==='\n"
+                + "if [ -d " + shEscape(QQ_UID) + " ]; then ls -1A " + shEscape(QQ_UID) + " 2>/dev/null | wc -l; else echo MISSING; fi\n"
+                + "echo '=== QQ_DATA top dirs (KB) ==='\n"
+                + "du -sk " + shEscape(QQ_DATA) + "/* 2>/dev/null | sort -rn | head -15\n"
+                + "echo '=== MEDIA top dirs (KB) ==='\n"
+                + "M=" + shEscape(root) + "\n"
+                + "[ -d \"$M\" ] || M=" + shEscape(QQ_MEDIA_ALT) + "\n"
+                + "echo \"media_root=$M\"\n"
+                + "if [ -d \"$M\" ]; then du -sk \"$M\"/* 2>/dev/null | sort -rn | head -20; else echo MEDIA_MISSING; fi\n"
+                + "echo '=== chatpic subdirs (KB) ==='\n"
+                + "if [ -d \"$M/chatpic\" ]; then du -sk \"$M/chatpic\"/* 2>/dev/null | sort -rn; fi\n";
+        try {
+            writeText(sh, s);
+            String out = runRoot(sh.getAbsolutePath(), work);
+            // Redact any full u_... UIDs or long QQ numbers inside directory names if present
+            out = UID_TOKEN_RE.matcher(out).replaceAll("u_***");
+            sb.append(out);
+        } catch (Exception e) {
+            sb.append("diag_error=").append(e.getMessage()).append("\n");
+        } finally {
+            deleteTree(scripts);
+        }
+        String text = sb.toString();
+        try { writeText(new File(debugDir(ctx), "last-diag.txt"), text); } catch (Exception ignored) {}
+        return text;
     }
 
     static JSONObject loadIndex(Context ctx) {
@@ -246,9 +375,12 @@ final class CacheScanner {
         return true;
     }
 
-    static final class Identity { String uin = "", uid = "", ntDirName = "", ntDirPath = "", source = ""; long lastMod = 0; }
+    static final class Identity {
+        String uin = "", uid = "", ntDirName = "", ntDirPath = "", source = "";
+        long lastMod = 0;
+        final Map<String, Long> dbSizes = new HashMap<String, Long>();
+    }
 
-    /** Scan binary/text file bytes in chunks for u_... UID tokens and optional UIN pairs, matching against target nt_qq_* dirs. */
     static void scanFileForUids(File f, Set<String> targetDirs, Map<String, Identity> matchedByDir, String sourceTag) {
         if (f == null || !f.isFile() || f.length() == 0 || f.length() > 32L * 1024 * 1024) return;
         try (FileInputStream in = new FileInputStream(f)) {
@@ -276,7 +408,6 @@ final class CacheScanner {
                         if (cur.uin.isEmpty() && uinByUid.containsKey(uid)) cur.uin = uinByUid.get(uid);
                     }
                 }
-                // Also backfill uin if beacon pair appeared right after token
                 for (Identity cur : matchedByDir.values()) {
                     if (cur.uin.isEmpty() && uinByUid.containsKey(cur.uid)) cur.uin = uinByUid.get(cur.uid);
                 }
@@ -285,12 +416,10 @@ final class CacheScanner {
         } catch (Exception ignored) {}
     }
 
-    /** Multi-source identity resolution: files/uid -> gpro*u_*.db -> beacon_db / shared_prefs / mmkv (all cryptographically verified against nt_qq_* hash). */
     static List<Identity> resolveIdentities(Map<String, Long> ntDirs, List<String> uidNames, List<String> gproNames, File fallbackDir) throws Exception {
         Set<String> targetDirs = ntDirs.keySet();
         Map<String, Identity> matched = new LinkedHashMap<String, Identity>();
 
-        // 1. files/uid filenames (uin###u_...)
         if (uidNames != null) {
             for (String n : uidNames) {
                 int i = n.indexOf("###");
@@ -316,8 +445,6 @@ final class CacheScanner {
                 }
             }
         }
-
-        // 2. gpro_v1-6_{nt_uid}.db or any u_... filename inside nt_qq_*
         if (gproNames != null && matched.size() < targetDirs.size()) {
             for (String fn : gproNames) {
                 Matcher m = UID_TOKEN_RE.matcher(fn);
@@ -331,8 +458,6 @@ final class CacheScanner {
                 }
             }
         }
-
-        // 3. Fallback metadata files copied by probe_uid_fallback (beacon_db, shared_prefs, small mmkv, files/uid contents)
         if (fallbackDir != null && fallbackDir.isDirectory() && matched.size() < targetDirs.size()) {
             scanFallbackTree(fallbackDir, targetDirs, matched);
         }
@@ -352,35 +477,9 @@ final class CacheScanner {
         File[] list = dir.listFiles();
         if (list == null) return;
         for (File f : list) {
-            if (f.isDirectory()) {
-                scanFallbackTree(f, targetDirs, matched);
-            } else {
-                scanFileForUids(f, targetDirs, matched, dir.getName());
-            }
+            if (f.isDirectory()) scanFallbackTree(f, targetDirs, matched);
+            else scanFileForUids(f, targetDirs, matched, dir.getName());
         }
-    }
-
-    /** Backwards-compatible helper used by tests when work/uid + work/db are already local. */
-    static List<Identity> findAllIdentities(File work) throws Exception {
-        File dbDir = new File(work, "db");
-        File uidDir = new File(work, "uid");
-        Map<String, Long> ntDirs = new LinkedHashMap<String, Long>();
-        List<String> gproNames = new ArrayList<String>();
-        File[] dirs = dbDir.listFiles();
-        if (dirs != null) for (File d : dirs) {
-            if (d.isDirectory() && d.getName().startsWith("nt_qq_")) {
-                long lm = Math.max(new File(d, "nt_msg.db").lastModified(), new File(d, "nt_msg.db-wal").lastModified());
-                ntDirs.put(d.getName(), lm);
-                File[] inner = d.listFiles();
-                if (inner != null) for (File f : inner) if (f.getName().contains("u_")) gproNames.add(f.getName());
-            }
-        }
-        List<String> uidNames = new ArrayList<String>();
-        File[] ufiles = uidDir.listFiles();
-        if (ufiles != null) for (File f : ufiles) uidNames.add(f.getName());
-        List<Identity> res = resolveIdentities(ntDirs, uidNames, gproNames, new File(work, "uid_meta"));
-        for (Identity id : res) id.ntDirPath = new File(dbDir, id.ntDirName).getAbsolutePath();
-        return res;
     }
 
     static Identity selectIdentity(List<Identity> all, String targetKey) {
@@ -399,8 +498,18 @@ final class CacheScanner {
         final Set<String> chats = new LinkedHashSet<String>();
     }
 
+    private static boolean isNoSpaceError(Throwable t) {
+        while (t != null) {
+            String m = t.getMessage();
+            if (m != null && (m.contains("ENOSPC") || m.contains("No space left"))) return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
     static void runScan(Context ctx, String targetUin) {
-        lastError = null; LOG.clear(); T0 = System.currentTimeMillis(); phase = "检测 QQ 账号与数据库";
+        lastError = null; LOG.clear(); T0 = System.currentTimeMillis(); phase = "检测 QQ 账号与存储空间";
+        DEBUG_LOG = debugEnabled(ctx);
         clearPreviewCache();
         File work = workDir(ctx);
         File dbDir = new File(work, "db"), uidMeta = new File(work, "uid_meta"), plain = new File(work, "plain"), scripts = new File(work, "scripts");
@@ -408,9 +517,10 @@ final class CacheScanner {
             work.mkdirs();
             deleteTree(dbDir); deleteTree(uidMeta); deleteTree(plain); deleteTree(scripts);
             dbDir.mkdirs(); plain.mkdirs(); scripts.mkdirs();
-            log("开始扫描");
+            long usable = work.getUsableSpace();
+            log("开始扫描（可用空间 " + fmtSize(usable) + "）");
 
-            // Stage 1: Lightweight root probe (no giant nt_db copy!)
+            // Stage 1: Lightweight probe of nt_db dirs, file sizes, gpro names, and files/uid
             File shProbe = new File(scripts, "probe.sh");
             String sProbe = "#!/system/bin/sh\n"
                     + "DB=" + shEscape(QQ_DB) + "\n"
@@ -424,6 +534,12 @@ final class CacheScanner {
                     + "  [ -f \"$d/nt_msg.db-wal\" ] && t2=$(stat -c '%Y' \"$d/nt_msg.db-wal\" 2>/dev/null || echo 0)\n"
                     + "  [ \"$t2\" -gt \"$t1\" ] 2>/dev/null && t1=\"$t2\"\n"
                     + "  printf 'DIR|%s|%s\\n' \"$dn\" \"$t1\"\n"
+                    + "  for n in nt_msg.db nt_msg.db-wal group_info.db group_info.db-wal profile_info.db profile_info.db-wal; do\n"
+                    + "    if [ -f \"$d/$n\" ]; then\n"
+                    + "      sz=$(stat -c '%s' \"$d/$n\" 2>/dev/null || echo 0)\n"
+                    + "      printf 'SZ|%s|%s|%s\\n' \"$dn\" \"$n\" \"$sz\"\n"
+                    + "    fi\n"
+                    + "  done\n"
                     + "  for f in \"$d\"/*u_*; do\n"
                     + "    [ -e \"$f\" ] && printf 'GPRO|%s\\n' \"$(basename \"$f\")\"\n"
                     + "  done\n"
@@ -443,6 +559,7 @@ final class CacheScanner {
             if (!probeOut.contains("PROBE_DONE")) throw new RuntimeException("探测 QQ 目录失败: " + probeOut.trim());
 
             Map<String, Long> ntDirs = new LinkedHashMap<String, Long>();
+            Map<String, Map<String, Long>> sizesByDir = new HashMap<String, Map<String, Long>>();
             List<String> uidNames = new ArrayList<String>();
             List<String> gproNames = new ArrayList<String>();
             boolean uidDirExists = probeOut.contains("UID_DIR_OK");
@@ -453,6 +570,15 @@ final class CacheScanner {
                         long lm = 0; try { lm = Long.parseLong(parts[2].trim()); } catch (Exception ignored) {}
                         ntDirs.put(parts[1].trim(), lm);
                     }
+                } else if (line.startsWith("SZ|")) {
+                    String[] parts = line.split("\\|");
+                    if (parts.length >= 4) {
+                        String dn = parts[1].trim(), fn = parts[2].trim();
+                        long sz = 0; try { sz = Long.parseLong(parts[3].trim()); } catch (Exception ignored) {}
+                        Map<String, Long> dm = sizesByDir.get(dn);
+                        if (dm == null) { dm = new HashMap<String, Long>(); sizesByDir.put(dn, dm); }
+                        dm.put(fn, sz);
+                    }
                 } else if (line.startsWith("UIDF|")) {
                     uidNames.add(line.substring(5).trim());
                 } else if (line.startsWith("GPRO|")) {
@@ -460,13 +586,12 @@ final class CacheScanner {
                 }
             }
             if (ntDirs.isEmpty()) throw new RuntimeException("QQ 的 nt_db 下没有找到任何账号数据库目录");
-            log("探测到 " + ntDirs.size() + " 个 nt_qq 目录，files/uid " + (uidDirExists ? (uidNames.size() + " 项") : "不存在"));
+            log("探测到 " + ntDirs.size() + " 个账号目录，files/uid " + (uidDirExists ? (uidNames.size() + " 项") : "不存在"));
 
             List<Identity> allIds = resolveIdentities(ntDirs, uidNames, gproNames, null);
-            if (allIds.size() < ntDirs.size()) {
-                // Stage 1b: Copy ONLY small metadata sources (beacon_db, shared_prefs, small mmkv, files/uid contents) for QQ 9.3.65+ fallback
+            if (allIds.size() < ntDirs.size() && usable > 48L * 1024 * 1024) {
                 phase = "从 QQ 配置中定位账号 UID";
-                log("files/uid 未完全匹配（已匹配 " + allIds.size() + "/" + ntDirs.size() + "），启用 beacon/mmkv/shared_prefs 兜底查找");
+                log("启用 beacon/mmkv/shared_prefs 兜底查找 UID");
                 uidMeta.mkdirs();
                 File shMeta = new File(scripts, "probe_meta.sh");
                 String sMeta = "#!/system/bin/sh\n"
@@ -510,60 +635,64 @@ final class CacheScanner {
                 deleteTree(uidMeta);
             }
 
-            if (allIds.isEmpty()) {
-                throw new RuntimeException("未能匹配到 QQ 账号 UID（找到 " + ntDirs.size() + " 个数据库目录，files/uid "
-                        + (uidDirExists ? ("共 " + uidNames.size() + " 项") : "不存在")
-                        + "，且在 gpro/beacon/mmkv/shared_prefs 中均未匹配到对应 UID）");
+            Identity id = allIds.isEmpty() ? null : selectIdentity(allIds, targetUin);
+            if (id != null && sizesByDir.containsKey(id.ntDirName)) id.dbSizes.putAll(sizesByDir.get(id.ntDirName));
+
+            long ntMsgSize = (id != null && id.dbSizes.containsKey("nt_msg.db")) ? id.dbSizes.get("nt_msg.db") : 0L;
+            long giSize = (id != null && id.dbSizes.containsKey("group_info.db")) ? id.dbSizes.get("group_info.db") : 0L;
+            long piSize = (id != null && id.dbSizes.containsKey("profile_info.db")) ? id.dbSizes.get("profile_info.db") : 0L;
+            long needDbBytes = ntMsgSize + giSize + piSize;
+            log("核心库总大小 " + fmtSize(needDbBytes) + " (nt_msg=" + fmtSize(ntMsgSize) + ", group=" + fmtSize(giSize) + ", profile=" + fmtSize(piSize) + ")");
+
+            boolean lowSpaceMode = false;
+            String lowSpaceReason = "";
+            QqParser.Result res = null;
+
+            if (id == null) {
+                lowSpaceMode = true;
+                lowSpaceReason = "未能匹配到账号 UID（已切换为免解密直扫模式，仍可直接清理大文件、视频与原图缓存）";
+                log(lowSpaceReason);
+            } else if (usable < needDbBytes + 64L * 1024 * 1024) {
+                lowSpaceMode = true;
+                lowSpaceReason = "手机可用空间仅 " + fmtSize(usable) + "，暂不足以解密 " + fmtSize(needDbBytes) + " 的 QQ 聊天库；已自动切换为低空间直扫模式，可先清理大文件/视频/原图腾出空间后再点重新扫描获取完整聊天分类。";
+                log("空间不足(" + fmtSize(usable) + " < " + fmtSize(needDbBytes + 64L * 1024 * 1024) + ")，启用低空间直扫模式");
+            } else {
+                // Zero-copy streaming decrypt directly from root cat -> plain/*.db (uses 1x space instead of 2x!)
+                try {
+                    String srcDir = QQ_DB + "/" + id.ntDirName;
+                    String uidHash = md5hex(id.uid);
+                    for (String name : new String[]{"nt_msg", "group_info", "profile_info"}) {
+                        long dsz = id.dbSizes.containsKey(name + ".db") ? id.dbSizes.get(name + ".db") : 0L;
+                        if (dsz <= 0) { log("缺失 " + name + ".db，跳过"); continue; }
+                        long wsz = id.dbSizes.containsKey(name + ".db-wal") ? id.dbSizes.get(name + ".db-wal") : 0L;
+                        phase = "流式解密 " + name + ".db (" + fmtSize(dsz) + ")";
+                        rootDecryptDb(srcDir + "/" + name + ".db", srcDir + "/" + name + ".db-wal", wsz,
+                                new File(plain, name + ".db"), new File(dbDir, name + ".db-wal"), uidHash);
+                    }
+                    log("数据库流式解密完成");
+                    phase = "解析聊天与嵌套转发引用";
+                    res = QqParser.parse(plain, id.uin, id.uid);
+                    if (id.uin.isEmpty() && res.profile != null) {
+                        String recovered = res.profile.optString("uin", "");
+                        if (!recovered.isEmpty()) id.uin = recovered;
+                    }
+                    int nested = res.nestedInlineResolved + res.nestedResidResolved + res.nestedPreviewResolved;
+                    log("解析完成: " + res.fullGroups.length() + " 个会话" + (nested > 0 ? ("，还原嵌套转发 " + nested + " 条") : ""));
+                } catch (Throwable dt) {
+                    if (isNoSpaceError(dt)) {
+                        deleteTree(plain); deleteTree(dbDir);
+                        lowSpaceMode = true;
+                        lowSpaceReason = "解密聊天库过程中设备空间耗尽（当前可用 " + fmtSize(work.getUsableSpace()) + "，聊天库 " + fmtSize(needDbBytes) + "）；已自动切换为低空间直扫模式，请先清理大文件或视频腾出空间后再重新扫描。";
+                        log("解密触发 ENOSPC，回退到低空间直扫模式");
+                        res = null;
+                    } else {
+                        throw dt;
+                    }
+                } finally {
+                    // Delete decrypted DBs immediately after parsing to release space BEFORE indexing!
+                    deleteTree(plain); deleteTree(dbDir);
+                }
             }
-
-            Identity id = selectIdentity(allIds, targetUin);
-            log("识别到 " + allIds.size() + " 个账号，选中 " + (id.uin.isEmpty() ? id.ntDirName : id.uin) + " (来源: " + id.source + ")");
-
-            // Stage 2: Selective copy of ONLY the 3 required DBs (+wal) from the chosen nt_qq_* dir!
-            phase = "读取 QQ 数据库（root 只读）";
-            File shCopy = new File(scripts, "copy_db.sh");
-            String srcDir = QQ_DB + "/" + id.ntDirName;
-            String sCopy = "#!/system/bin/sh\n"
-                    + "SRC=" + shEscape(srcDir) + "\n"
-                    + "OUT=" + shEscape(dbDir.getAbsolutePath()) + "\n"
-                    + "mkdir -p \"$OUT\"\n"
-                    + "for n in nt_msg.db nt_msg.db-wal group_info.db group_info.db-wal profile_info.db profile_info.db-wal; do\n"
-                    + "  [ -f \"$SRC/$n\" ] && cp -f \"$SRC/$n\" \"$OUT/$n\"\n"
-                    + "done\n"
-                    + "chown -R " + Process.myUid() + ":" + Process.myUid() + " \"$OUT\" 2>/dev/null || true\n"
-                    + "chmod -R u+rwX \"$OUT\" 2>/dev/null || true\n"
-                    + "restorecon -R \"$OUT\" 2>/dev/null || true\n"
-                    + "echo COPY_OK\n";
-            writeText(shCopy, sCopy);
-            String outCopy = runRoot(shCopy.getAbsolutePath(), work);
-            if (!outCopy.contains("COPY_OK")) throw new RuntimeException("root 复制 QQ 数据库失败: " + outCopy.trim());
-            log("已按需复制 3 个核心库");
-
-            String uidHash = md5hex(id.uid);
-            for (String name : new String[]{"nt_msg", "group_info", "profile_info"}) {
-                File raw = new File(dbDir, name + ".db");
-                if (!raw.exists()) { log("缺失 " + name + ".db，跳过"); continue; }
-                String rand = SqlCipherDecrypt.readRand(raw);
-                if (rand == null) throw new RuntimeException("无法读取 " + name + ".db 头部随机串");
-                String key = md5hex(uidHash + rand);
-                File wal = new File(dbDir, name + ".db-wal");
-                phase = "解密 " + name + ".db";
-                SqlCipherDecrypt.decrypt(raw, wal.exists() ? wal : null, new File(plain, name + ".db"), key.getBytes(StandardCharsets.US_ASCII));
-                // Free encrypted copy right after decrypting to halve peak disk usage on huge QQ DBs
-                raw.delete();
-                if (wal.exists()) wal.delete();
-            }
-            log("数据库已解密");
-
-            phase = "解析聊天与嵌套转发引用";
-            QqParser.Result res = QqParser.parse(plain, id.uin, id.uid);
-            if (id.uin.isEmpty() && res.profile != null) {
-                String recovered = res.profile.optString("uin", "");
-                if (!recovered.isEmpty()) id.uin = recovered;
-            }
-            int nested = res.nestedInlineResolved + res.nestedResidResolved + res.nestedPreviewResolved;
-            log("解析完成: " + res.fullGroups.length() + " 个会话"
-                    + (nested > 0 ? ("，还原嵌套转发 " + nested + " 条") : ""));
 
             phase = "扫描 QQ 缓存文件";
             String root = activeRoot();
@@ -595,24 +724,32 @@ final class CacheScanner {
             phase = "整理聊天缓存分类";
             List<Inv> invs = parseInventory(out2, resolvedRoot);
             log("扫描到 " + invs.size() + " 个缓存文件");
-            JSONObject idx = buildIndex(res, id, allIds, invs, resolvedRoot);
+            JSONObject idx = buildIndex(res, id, allIds, invs, resolvedRoot, lowSpaceMode, lowSpaceReason);
             writeText(indexFile(ctx), idx.toString());
             INDEX = idx;
-            log("分类完成: " + idx.optJSONArray("chats").length() + " 个分类，共 " + idx.optLong("totalBytes") + " 字节");
+            log("分类完成: " + idx.optJSONArray("chats").length() + " 个分类，共 " + fmtSize(idx.optLong("totalBytes")));
+            if (DEBUG_LOG) collectDiagnostics(ctx);
             log("扫描完成");
         } catch (Throwable t) {
             lastError = t.getMessage() == null ? t.toString() : t.getMessage();
             log("失败: " + lastError);
+            if (DEBUG_LOG) {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                t.printStackTrace(new java.io.PrintWriter(sw));
+                dlog("堆栈: " + sw.toString().replace("\n", " | "));
+                collectDiagnostics(ctx);
+            }
         } finally {
-            // Security & storage hygiene: always remove temporary copied/decrypted QQ DBs immediately after scan
             deleteTree(dbDir); deleteTree(uidMeta); deleteTree(plain); deleteTree(scripts);
             phase = "";
             try {
                 StringBuilder sb = new StringBuilder();
-                sb.append("time=").append(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new java.util.Date()))
-                  .append(" error=").append(lastError == null ? "null" : lastError).append("\n");
+                String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+                sb.append("time=").append(ts).append(" error=").append(lastError == null ? "null" : lastError).append("\n");
                 synchronized (LOG) { for (String l : LOG) sb.append(l).append("\n"); }
-                writeText(logFile(ctx), sb.toString());
+                String logText = sb.toString();
+                writeText(logFile(ctx), logText);
+                if (DEBUG_LOG) appendDebugLog(ctx, "scan-history.log", "\n===== " + ts + " =====\n" + logText);
             } catch (Exception ignored) {}
             RUNNING.set(false);
         }
@@ -679,20 +816,18 @@ final class CacheScanner {
         }
     }
 
-    static JSONObject buildIndex(QqParser.Result res, Identity id, List<Inv> invs, String root) throws Exception {
-        List<Identity> single = new ArrayList<Identity>();
-        single.add(id);
-        return buildIndex(res, id, single, invs, root);
+    static JSONObject buildIndex(QqParser.Result res, Identity id, List<Identity> allIds, List<Inv> invs, String root) throws Exception {
+        return buildIndex(res, id, allIds, invs, root, false, "");
     }
 
-    static JSONObject buildIndex(QqParser.Result res, Identity id, List<Identity> allIds, List<Inv> invs, String root) throws Exception {
+    static JSONObject buildIndex(QqParser.Result res, Identity id, List<Identity> allIds, List<Inv> invs, String root, boolean lowSpaceMode, String lowSpaceReason) throws Exception {
         Map<String, Inv> byRel = new HashMap<String, Inv>();
         Map<String, Inv> byFolderName = new HashMap<String, Inv>();
         for (Inv f : invs) {
             byRel.put(f.rel, f);
             if (f.area.startsWith("chat")) byFolderName.put(f.area + "/" + f.name, f);
         }
-        JSONArray full = res.fullGroups == null ? new JSONArray() : res.fullGroups;
+        JSONArray full = (res == null || res.fullGroups == null) ? new JSONArray() : res.fullGroups;
         List<JSONObject> chats = new ArrayList<JSONObject>();
         Map<String, Set<String>> chatFiles = new LinkedHashMap<String, Set<String>>();
 
@@ -743,13 +878,10 @@ final class CacheScanner {
             chatFiles.put(gid, fileIds); chats.add(co);
         }
 
-        // Attach metadata + preview (fast thumb) + fullPreview (crisp lightbox)
         for (Inv f : invs) {
-            if (!f.md5.isEmpty() && res.mediaMeta != null) {
+            if (!f.md5.isEmpty() && res != null && res.mediaMeta != null) {
                 QqParser.MediaMeta mm = res.mediaMeta.get(f.md5);
-                if (mm != null) {
-                    f.origName = mm.origName; f.w = mm.w; f.h = mm.h; f.duration = mm.duration;
-                }
+                if (mm != null) { f.origName = mm.origName; f.w = mm.w; f.h = mm.h; f.duration = mm.duration; }
             }
             if ("image".equals(f.kind) && !f.md5.isEmpty()) {
                 String up = f.md5.toUpperCase(Locale.US);
@@ -777,14 +909,36 @@ final class CacheScanner {
             }
         }
 
-        // unattributed pseudo-chat
-        Set<String> otherIds = new LinkedHashSet<String>();
-        for (Inv f : invs) if (f.chats.isEmpty()) otherIds.add(f.id);
-        if (!otherIds.isEmpty()) {
-            JSONObject other = new JSONObject();
-            other.put("id", "other"); other.put("type", "other"); other.put("name", "未归属缓存"); other.put("memberCount", 0);
-            other.put("fileIds", new JSONArray(otherIds));
-            chatFiles.put("other", otherIds); chats.add(other);
+        if (lowSpaceMode && chats.isEmpty()) {
+            // In low-space cache-only mode, group cleanly by media cache area so the user can immediately clean huge videos/raws
+            String[][] buckets = {
+                {"area_video", "视频缓存", "video"},
+                {"area_raw", "高清原图缓存", "raw"},
+                {"area_img", "压缩图缓存", "img"},
+                {"area_thumb", "缩略图与封面缓存", "thumb"},
+            };
+            for (String[] b : buckets) {
+                Set<String> ids = new LinkedHashSet<String>();
+                for (Inv f : invs) {
+                    boolean hit = ("video".equals(b[2]) && ("video".equals(f.quality) || "video_thumb".equals(f.quality)))
+                            || b[2].equals(f.quality);
+                    if (hit) { f.chats.add(b[0]); ids.add(f.id); }
+                }
+                if (ids.isEmpty()) continue;
+                JSONObject co = new JSONObject();
+                co.put("id", b[0]); co.put("type", "other"); co.put("name", b[1]); co.put("memberCount", 0);
+                co.put("fileIds", new JSONArray(ids));
+                chatFiles.put(b[0], ids); chats.add(co);
+            }
+        } else {
+            Set<String> otherIds = new LinkedHashSet<String>();
+            for (Inv f : invs) if (f.chats.isEmpty()) otherIds.add(f.id);
+            if (!otherIds.isEmpty()) {
+                JSONObject other = new JSONObject();
+                other.put("id", "other"); other.put("type", "other"); other.put("name", "未归属缓存"); other.put("memberCount", 0);
+                other.put("fileIds", new JSONArray(otherIds));
+                chatFiles.put("other", otherIds); chats.add(other);
+            }
         }
 
         Map<String, Inv> byId = new HashMap<String, Inv>();
@@ -799,16 +953,18 @@ final class CacheScanner {
         JSONObject idx = new JSONObject();
         idx.put("schema", 2);
         idx.put("scannedAt", System.currentTimeMillis() / 1000);
+        idx.put("lowSpace", lowSpaceMode);
+        if (lowSpaceMode && lowSpaceReason != null) idx.put("lowSpaceReason", lowSpaceReason);
         JSONObject account = new JSONObject();
-        account.put("uin", id.uin.isEmpty() ? id.ntDirName : id.uin);
-        account.put("nickname", res.profile == null ? "" : res.profile.optString("nickname", ""));
+        account.put("uin", id == null ? "" : (id.uin.isEmpty() ? id.ntDirName : id.uin));
+        account.put("nickname", (res == null || res.profile == null) ? "" : res.profile.optString("nickname", ""));
         idx.put("account", account);
         JSONArray accs = new JSONArray();
         if (allIds != null) for (Identity ai : allIds) {
             JSONObject ao = new JSONObject();
             String key = ai.uin.isEmpty() ? ai.ntDirName : ai.uin;
             ao.put("uin", key);
-            ao.put("active", ai.ntDirName.equals(id.ntDirName));
+            ao.put("active", id != null && ai.ntDirName.equals(id.ntDirName));
             accs.put(ao);
         }
         idx.put("accounts", accs);
@@ -852,7 +1008,6 @@ final class CacheScanner {
         fileIds.add(f.id);
     }
 
-    /** Remove deleted file IDs from the in-memory index, repair preview links, and recalc all chat/global stats. */
     static JSONObject pruneIndex(JSONObject idx, Set<String> removedIds) throws Exception {
         if (idx == null || removedIds == null || removedIds.isEmpty()) return idx;
         JSONObject files = idx.optJSONObject("files");

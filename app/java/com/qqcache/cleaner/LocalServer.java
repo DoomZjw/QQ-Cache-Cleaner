@@ -11,6 +11,8 @@ import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -19,7 +21,7 @@ import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Localhost-only server: WebView assets + scan/delete/preview/video APIs. Requires per-launch token cookie. */
+/** Localhost-only server: WebView assets + scan/delete/preview/video/debug APIs. Requires per-launch token cookie. */
 final class LocalServer {
     private final Context ctx;
     private final ServerSocket server;
@@ -155,6 +157,7 @@ final class LocalServer {
                 o.put("phase", CacheScanner.phase == null ? "" : CacheScanner.phase);
                 o.put("error", CacheScanner.lastError == null ? JSONObject.NULL : CacheScanner.lastError);
                 o.put("log", new JSONArray(CacheScanner.LOG));
+                o.put("debugLog", CacheScanner.debugEnabled(ctx));
                 JSONObject idx = CacheScanner.loadIndex(ctx);
                 o.put("hasIndex", idx != null);
                 o.put("scannedAt", idx == null ? 0 : idx.optLong("scannedAt", 0));
@@ -189,6 +192,44 @@ final class LocalServer {
                     json(out, 200, o.toString());
                 }
                 return;
+            }
+            if ("/api/debug".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    if ("POST".equalsIgnoreCase(method)) {
+                        JSONObject req = body.length > 0 ? new JSONObject(new String(body, StandardCharsets.UTF_8)) : new JSONObject();
+                        if (req.has("enabled")) CacheScanner.setDebugEnabled(ctx, req.optBoolean("enabled", false));
+                        String act = req.optString("action", "");
+                        if ("probe".equals(act)) {
+                            o.put("summary", DebugReport.buildSummary(ctx, true));
+                        } else if ("clear".equals(act)) {
+                            CacheScanner.deleteTree(CacheScanner.debugDir(ctx));
+                            o.put("summary", DebugReport.buildSummary(ctx, false));
+                        } else {
+                            o.put("summary", DebugReport.buildSummary(ctx, false));
+                        }
+                        o.put("ok", true);
+                        o.put("enabled", CacheScanner.debugEnabled(ctx));
+                    } else {
+                        o.put("ok", true);
+                        o.put("enabled", CacheScanner.debugEnabled(ctx));
+                        o.put("summary", DebugReport.buildSummary(ctx, false));
+                    }
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/client-log".equals(path)) {
+                try {
+                    if (CacheScanner.debugEnabled(ctx)) {
+                        String msg = new String(body, StandardCharsets.UTF_8);
+                        if (msg.length() > 4000) msg = msg.substring(0, 4000);
+                        String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+                        CacheScanner.appendDebugLog(ctx, "client-errors.log", ts + " " + msg + "\n");
+                    }
+                } catch (Exception ignored) {}
+                json(out, 200, "{\"ok\":true}"); return;
             }
             if ("/api/preview".equals(path)) {
                 try {
@@ -234,7 +275,6 @@ final class LocalServer {
                 return;
             }
 
-            // static web assets
             if ("/".equals(path)) path = "/index.html";
             if (path.startsWith("/")) path = path.substring(1);
             if (path.contains("..") || path.isEmpty()) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
