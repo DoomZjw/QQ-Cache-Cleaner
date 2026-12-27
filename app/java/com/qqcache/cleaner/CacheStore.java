@@ -599,6 +599,51 @@ final class CacheStore {
         }
     }
 
+    /** Batch lock or unlock all files matching the current detail scope and optional quality filter. */
+    static JSONObject setLockedScope(Context ctx, String scope, String id, String qFilter, boolean locked) throws Exception {
+        synchronized (LOCK) {
+            SQLiteDatabase d = openReadWrite(ctx);
+            if (d == null) throw new RuntimeException("还没有扫描结果");
+            ScopeSql fs = buildScope(scope, id, qFilter);
+            String[] args = fs.args.toArray(new String[0]);
+            List<String> targetIds = new ArrayList<String>();
+            Set<String> set = getLockedRels(ctx);
+            int targetVal = locked ? 1 : 0;
+            try (Cursor c = d.rawQuery("SELECT DISTINCT f.id, f.rel FROM " + fs.from + " WHERE " + fs.where + " AND f.locked != " + targetVal, args)) {
+                while (c.moveToNext()) {
+                    targetIds.add(c.getString(0));
+                    String rel = c.getString(1);
+                    if (locked) set.add(rel); else set.remove(rel);
+                }
+            }
+            if (!targetIds.isEmpty()) {
+                saveLockedRels(ctx, set);
+                d.beginTransaction();
+                try {
+                    final int CHUNK = 400;
+                    for (int off = 0; off < targetIds.size(); off += CHUNK) {
+                        int end = Math.min(targetIds.size(), off + CHUNK);
+                        String[] idArgs = targetIds.subList(off, end).toArray(new String[0]);
+                        d.execSQL("UPDATE files SET locked=" + targetVal + " WHERE id IN (" + placeholders(idArgs.length) + ")", idArgs);
+                    }
+                    d.setTransactionSuccessful();
+                } finally {
+                    d.endTransaction();
+                }
+            }
+            long lockedCount = 0;
+            try (Cursor c = d.rawQuery("SELECT COUNT(*) FROM files WHERE locked=1", null)) {
+                if (c.moveToFirst()) lockedCount = c.getLong(0);
+            }
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            o.put("locked", locked);
+            o.put("changed", targetIds.size());
+            o.put("lockedCount", lockedCount);
+            return o;
+        }
+    }
+
     private static String placeholders(int n) {
         StringBuilder sb = new StringBuilder(n * 2);
         for (int i = 0; i < n; i++) { if (i > 0) sb.append(','); sb.append('?'); }

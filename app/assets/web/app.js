@@ -712,6 +712,16 @@ function selectionStats() {
   return { chatCount: 0, count: state.selected.size, bytes: state.selectedBytes };
 }
 
+function updateLockAllBtn() {
+  const btn = $('#lock-all-btn'); if (!btn) return;
+  let total = 0, locked = 0;
+  for (const g of state.groups) { total += g.count || 0; locked += g.lockedCount || 0; }
+  const allLocked = total > 0 && locked >= total;
+  btn.disabled = total === 0;
+  btn.classList.toggle('on', allLocked);
+  btn.textContent = allLocked ? '取消全锁' : '全部锁定';
+}
+
 function updateSelectionBar() {
   const st = selectionStats();
   const bar = $('#selection-bar');
@@ -731,6 +741,7 @@ function updateSelectionBar() {
   if (delBtn && !state.preparingDel) delBtn.disabled = st.count === 0 || state.deleting;
   if (state.view === 'detail') {
     $('#clear-sel-btn').classList.toggle('hidden', state.selected.size === 0);
+    updateLockAllBtn();
     if (state.previewOpen) updatePreviewButtons();
   }
 }
@@ -854,7 +865,10 @@ async function toggleLock(id) {
     if (next) selectDelete(id);
     f.locked = next;
     const g = f._gkey ? state.groupByKey[f._gkey] : null;
-    if (g) g.unlockedCount = Math.max(0, (g.unlockedCount || 0) + (next ? -1 : 1));
+    if (g) {
+      g.unlockedCount = Math.max(0, (g.unlockedCount || 0) + (next ? -1 : 1));
+      g.lockedCount = Math.max(0, (g.lockedCount || 0) + (next ? 1 : -1));
+    }
     if (state.summary) state.summary.lockedCount = r.lockedCount;
     updateSingleItemDom(id, true);
     if (f._gkey) updateGroupHeaderDom(f._gkey);
@@ -862,6 +876,35 @@ async function toggleLock(id) {
     toast(next ? '已锁定，全选时将自动跳过' : '已解锁', 1600);
   } catch (e) {
     toast('锁定失败：' + (e.message || e));
+  }
+}
+
+async function toggleLockAllCurrent() {
+  const btn = $('#lock-all-btn');
+  let total = 0, locked = 0;
+  for (const g of state.groups) { total += g.count || 0; locked += g.lockedCount || 0; }
+  if (!total) return;
+  const targetLocked = !(locked >= total);
+  if (btn) { btn.disabled = true; btn.textContent = '处理中…'; }
+  try {
+    const r = await apiPost('/api/lock-scope', {
+      scope: state.detailKind,
+      id: currentScopeId(),
+      q: state.qualityFilter,
+      locked: targetLocked,
+    });
+    if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
+    if (state.summary && r.lockedCount != null) state.summary.lockedCount = r.lockedCount;
+    if (targetLocked) {
+      selectClear(); state.groupAutoSel = {}; state.groupFullSel = {};
+    }
+    await loadDetail();
+    toast(targetLocked
+      ? `已锁定 ${r.changed || 0} 项缓存，跨群共享文件已同步保护`
+      : `已取消锁定 ${r.changed || 0} 项缓存`, 2400);
+  } catch (e) {
+    updateLockAllBtn();
+    toast('批量锁定失败：' + (e.message || e));
   }
 }
 
@@ -1486,6 +1529,7 @@ function bindEvents() {
   });
 
   $('#select-all-btn').addEventListener('click', toggleAllCurrent);
+  $('#lock-all-btn').addEventListener('click', toggleLockAllCurrent);
   $('#clear-sel-btn').addEventListener('click', () => { selectClear(); state.groupAutoSel = {}; state.groupFullSel = {}; updateSelectionUI(); });
   $('#sel-delete-btn').addEventListener('click', openDeleteDialog);
 

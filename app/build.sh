@@ -8,7 +8,7 @@ APP="$(cd "$(dirname "$0")" && pwd)"
 OUT="$APP/build"
 rm -rf "$OUT"; mkdir -p "$OUT/gen/com/qqcache/cleaner" "$OUT/classes" "$OUT/dex"
 # Distro aapt (v1) is used because SDK aapt2 here is x86_64; android-29 is the newest platform jar it can parse.
-aapt package -f -m -J "$OUT/gen" -M "$APP/AndroidManifest.xml" -S "$APP/res" -A "$APP/assets" -I "$PLAT" -F "$OUT/base.apk" --min-sdk-version 26 --target-sdk-version 29 --version-code 9 --version-name 1.3.2
+aapt package -f -m -J "$OUT/gen" -M "$APP/AndroidManifest.xml" -S "$APP/res" -A "$APP/assets" -I "$PLAT" -F "$OUT/base.apk" --min-sdk-version 26 --target-sdk-version 29 --version-code 10 --version-name 1.3.3
 find "$APP/java" "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac --release 8 -encoding UTF-8 -cp "$PLAT" -d "$OUT/classes" @"$OUT/sources.txt"
 jar cf "$OUT/app.jar" -C "$OUT/classes" .

@@ -230,6 +230,17 @@ final class LocalServer {
                 }
                 json(out, 200, o.toString()); return;
             }
+            if ("/api/lock-scope".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                    o = CacheStore.setLockedScope(ctx, req.optString("scope", ""), req.optString("id", ""),
+                            req.optString("q", "all"), req.optBoolean("locked", true));
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
+            }
             if ("/api/summarize-delete".equals(path)) {
                 JSONObject o = new JSONObject();
                 try {
