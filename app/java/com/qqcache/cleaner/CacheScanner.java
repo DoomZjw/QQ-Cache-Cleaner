@@ -53,6 +53,15 @@ final class CacheScanner {
     static volatile String phase = "";
     static volatile String lastError = null;
     static final List<String> LOG = Collections.synchronizedList(new ArrayList<String>());
+
+    static final AtomicBoolean DEL_RUNNING = new AtomicBoolean(false);
+    static volatile String delPhase = "";
+    static volatile int delTotal = 0;
+    static volatile int delDone = 0;
+    static volatile int delDeleted = 0;
+    static volatile long delBytes = 0;
+    static volatile String delError = null;
+    static volatile JSONObject delResult = null;
     static volatile long T0 = 0;
     static volatile boolean DEBUG_LOG = false;
 
@@ -394,6 +403,7 @@ final class CacheScanner {
 
     static boolean start(Context ctx, final String targetUin, final boolean fastCacheOnly) {
         final Context app = ctx.getApplicationContext();
+        if (DEL_RUNNING.get()) return false;
         if (!RUNNING.compareAndSet(false, true)) return false;
         Thread t = new Thread(() -> runScan(app, targetUin == null ? "" : targetUin.trim(), fastCacheOnly), "qqcache-scan");
         t.setDaemon(true);
@@ -1062,7 +1072,49 @@ final class CacheScanner {
         st.bindString(1, k); st.bindString(2, v); st.executeInsert();
     }
 
+    static JSONObject getDeleteStatus() throws Exception {
+        JSONObject o = new JSONObject();
+        boolean running = DEL_RUNNING.get();
+        o.put("running", running);
+        o.put("phase", delPhase == null ? "" : delPhase);
+        o.put("total", delTotal);
+        o.put("done", delDone);
+        o.put("deleted", delDeleted);
+        o.put("bytes", delBytes);
+        o.put("error", delError == null ? JSONObject.NULL : delError);
+        if (!running && delResult != null) o.put("result", delResult);
+        return o;
+    }
+
+    static boolean startDelete(Context ctx, final JSONArray ids, final boolean skipShared, final String scope, final String scopeId) {
+        if (RUNNING.get()) return false;
+        if (!DEL_RUNNING.compareAndSet(false, true)) return false;
+        final Context app = ctx.getApplicationContext();
+        delPhase = "准备清理列表…";
+        delTotal = ids == null ? 0 : ids.length();
+        delDone = 0;
+        delDeleted = 0;
+        delBytes = 0;
+        delError = null;
+        delResult = null;
+        Thread t = new Thread(() -> {
+            try {
+                delResult = deleteFiles(app, ids, skipShared, scope, scopeId);
+                delPhase = "清理完成";
+            } catch (Throwable e) {
+                delError = e.getMessage() == null ? e.toString() : e.getMessage();
+                delPhase = "";
+            } finally {
+                DEL_RUNNING.set(false);
+            }
+        }, "qqcache-del");
+        t.setDaemon(true);
+        t.start();
+        return true;
+    }
+
     static JSONObject deleteFiles(Context ctx, JSONArray ids, boolean skipShared, String scope, String scopeId) throws Exception {
+        delPhase = "校验清理列表…";
         String idxRoot = CacheStore.getRoot(ctx);
         if (idxRoot.isEmpty()) throw new RuntimeException("还没有扫描结果，请先扫描");
         String curRoot = activeRoot();
@@ -1072,6 +1124,11 @@ final class CacheScanner {
 
         Map<String, Object[]> targets = CacheStore.collectDeleteTargets(ctx, ids, skipShared, scope, scopeId);
         if (targets.isEmpty()) throw new RuntimeException("没有可清理的未锁定缓存");
+        delTotal = targets.size();
+        delDone = 0;
+        delDeleted = 0;
+        delBytes = 0;
+        delPhase = "正在删除缓存 (0 / " + delTotal + ")";
 
         File work = workDir(ctx); work.mkdirs();
         File listFile = new File(work, "delete-list.txt");
@@ -1083,41 +1140,76 @@ final class CacheScanner {
                 + "ROOT=" + shEscape(idxRoot) + "\n"
                 + "LIST=" + shEscape(listFile.getAbsolutePath()) + "\n"
                 + "n=0\n"
+                + "flush_batch() {\n"
+                + "  if rm -f -- \"$@\" 2>/dev/null; then\n"
+                + "    for x in \"$@\"; do printf 'RM\\t%s\\n' \"$x\"; n=$((n+1)); done\n"
+                + "  else\n"
+                + "    for x in \"$@\"; do\n"
+                + "      if [ ! -e \"$x\" ] && [ ! -L \"$x\" ]; then printf 'RM\\t%s\\n' \"$x\"; n=$((n+1)); fi\n"
+                + "    done\n"
+                + "  fi\n"
+                + "}\n"
+                + "set --\n"
                 + "while IFS= read -r p; do\n"
                 + "  case \"$p\" in\n"
                 + "    \"$ROOT\"/*)\n"
                 + "      if [ -f \"$p\" ] || [ -L \"$p\" ]; then\n"
-                + "        if rm -f -- \"$p\"; then printf 'RM\\t%s\\n' \"$p\"; n=$((n+1)); fi\n"
+                + "        set -- \"$@\" \"$p\"\n"
+                + "        if [ \"$#\" -ge 80 ]; then flush_batch \"$@\"; set --; fi\n"
                 + "      else\n"
                 + "        printf 'GONE\\t%s\\n' \"$p\"\n"
                 + "      fi;;\n"
                 + "  esac\n"
                 + "done < \"$LIST\"\n"
+                + "if [ \"$#\" -gt 0 ]; then flush_batch \"$@\"; fi\n"
                 + "echo \"DELETE_DONE $n\"\n";
         writeText(sh, script);
-        String out;
+
+        long removedBytes = 0; int removed = 0; int processed = 0;
+        boolean sawDone = false;
+        Set<String> removedIds = new HashSet<String>(targets.size() * 2);
+        StringBuilder errTail = new StringBuilder();
         try {
-            out = runRoot(sh.getAbsolutePath(), work);
+            java.lang.Process p = startRootCmd("sh " + shEscape(sh.getAbsolutePath()));
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8), 32768)) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("RM\t")) {
+                        String path = line.substring(3);
+                        Object[] info = targets.get(path);
+                        if (info != null) { removedIds.add((String) info[0]); removedBytes += (Long) info[1]; }
+                        removed++; processed++;
+                    } else if (line.startsWith("GONE\t")) {
+                        String path = line.substring(5);
+                        Object[] info = targets.get(path);
+                        if (info != null) removedIds.add((String) info[0]);
+                        processed++;
+                    } else if (line.startsWith("DELETE_DONE")) {
+                        sawDone = true;
+                    } else if (errTail.length() < 300) {
+                        errTail.append(line).append(' ');
+                    }
+                    if ((processed & 63) == 0 || sawDone) {
+                        delDone = processed;
+                        delDeleted = removed;
+                        delBytes = removedBytes;
+                        delPhase = "正在删除缓存 (" + processed + " / " + delTotal + ")";
+                    }
+                }
+            } finally {
+                try { p.destroy(); } catch (Exception ignored) {}
+            }
+            p.waitFor();
         } finally {
             listFile.delete();
             sh.delete();
         }
-        long removedBytes = 0; int removed = 0;
-        Set<String> removedIds = new HashSet<String>();
-        for (String line : out.split("\n")) {
-            if (line.startsWith("RM\t")) {
-                String p = line.substring(3);
-                Object[] info = targets.get(p);
-                if (info != null) { removedIds.add((String) info[0]); removedBytes += (Long) info[1]; }
-                removed++;
-            } else if (line.startsWith("GONE\t")) {
-                String p = line.substring(5);
-                Object[] info = targets.get(p);
-                if (info != null) removedIds.add((String) info[0]);
-            }
-        }
-        if (!out.contains("DELETE_DONE")) throw new RuntimeException("删除脚本未正常结束: " + out.trim());
+        if (!sawDone) throw new RuntimeException("删除脚本未正常结束: " + errTail.toString().trim());
 
+        delDone = delTotal;
+        delDeleted = removed;
+        delBytes = removedBytes;
+        delPhase = "更新本地索引…";
         clearPreviewCache();
         clearPreviewVideo(ctx);
         if (!removedIds.isEmpty()) CacheStore.pruneDeleted(ctx, removedIds);

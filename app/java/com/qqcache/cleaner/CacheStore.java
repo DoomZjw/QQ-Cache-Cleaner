@@ -599,6 +599,12 @@ final class CacheStore {
         }
     }
 
+    private static String placeholders(int n) {
+        StringBuilder sb = new StringBuilder(n * 2);
+        for (int i = 0; i < n; i++) { if (i > 0) sb.append(','); sb.append('?'); }
+        return sb.toString();
+    }
+
     /** Summarize a list of candidate IDs for the delete confirm dialog (skips locked files automatically). */
     static JSONObject summarizeSelection(Context ctx, JSONArray ids, String scope, String scopeId) throws Exception {
         synchronized (LOCK) {
@@ -607,32 +613,51 @@ final class CacheStore {
             int total = 0, shared = 0, lockedSkipped = 0;
             long bytes = 0, sharedBytes = 0;
             Map<String, Integer> qm = new HashMap<String, Integer>();
-            Set<String> seen = new HashSet<String>();
+            List<String> uniq = new ArrayList<String>(ids.length());
+            Set<String> seen = new HashSet<String>(ids.length() * 2);
+            for (int i = 0; i < ids.length(); i++) {
+                String fid = ids.optString(i, "");
+                if (!fid.isEmpty() && seen.add(fid)) uniq.add(fid);
+            }
             Set<String> batchSet = new HashSet<String>();
             if ("batch".equals(scope) && scopeId != null) {
                 for (String s : scopeId.split(",")) if (!s.trim().isEmpty()) batchSet.add(s.trim());
             }
-            for (int i = 0; i < ids.length(); i++) {
-                String fid = ids.optString(i, "");
-                if (fid.isEmpty() || !seen.add(fid)) continue;
-                try (Cursor c = d.rawQuery("SELECT size, quality, chat_count, locked FROM files WHERE id=?", new String[]{fid})) {
-                    if (!c.moveToFirst()) continue;
-                    if (c.getInt(3) != 0) { lockedSkipped++; continue; }
-                    long sz = c.getLong(0);
-                    String q = c.getString(1);
-                    int cc = c.getInt(2);
-                    total++; bytes += sz;
-                    qm.put(q, (qm.containsKey(q) ? qm.get(q) : 0) + 1);
-                    if (cc > 1) {
-                        boolean outShared = true;
-                        if ("batch".equals(scope) && !batchSet.isEmpty()) {
-                            outShared = false;
-                            try (Cursor cc2 = d.rawQuery("SELECT chat_id FROM chat_files WHERE file_id=?", new String[]{fid})) {
-                                while (cc2.moveToNext()) if (!batchSet.contains(cc2.getString(0))) { outShared = true; break; }
+            final int CHUNK = 400;
+            for (int off = 0; off < uniq.size(); off += CHUNK) {
+                int end = Math.min(uniq.size(), off + CHUNK);
+                String[] args = uniq.subList(off, end).toArray(new String[0]);
+                String ph = placeholders(args.length);
+                List<String> multiChatFids = new ArrayList<String>();
+                Map<String, Long> multiChatSize = new HashMap<String, Long>();
+                try (Cursor c = d.rawQuery("SELECT id, size, quality, chat_count, locked FROM files WHERE id IN (" + ph + ")", args)) {
+                    while (c.moveToNext()) {
+                        if (c.getInt(4) != 0) { lockedSkipped++; continue; }
+                        String fid = c.getString(0);
+                        long sz = c.getLong(1);
+                        String q = c.getString(2);
+                        int cc = c.getInt(3);
+                        total++; bytes += sz;
+                        qm.put(q, (qm.containsKey(q) ? qm.get(q) : 0) + 1);
+                        if (cc > 1) {
+                            if ("batch".equals(scope) && !batchSet.isEmpty()) {
+                                multiChatFids.add(fid);
+                                multiChatSize.put(fid, sz);
+                            } else {
+                                shared++; sharedBytes += sz;
                             }
                         }
-                        if (outShared) { shared++; sharedBytes += sz; }
                     }
+                }
+                if (!multiChatFids.isEmpty()) {
+                    Set<String> outSharedSet = new HashSet<String>();
+                    String[] mArgs = multiChatFids.toArray(new String[0]);
+                    try (Cursor cc2 = d.rawQuery("SELECT file_id, chat_id FROM chat_files WHERE file_id IN (" + placeholders(mArgs.length) + ")", mArgs)) {
+                        while (cc2.moveToNext()) {
+                            if (!batchSet.contains(cc2.getString(1))) outSharedSet.add(cc2.getString(0));
+                        }
+                    }
+                    for (String fid : outSharedSet) { shared++; sharedBytes += multiChatSize.get(fid); }
                 }
             }
             JSONObject qObj = new JSONObject();
@@ -661,32 +686,54 @@ final class CacheStore {
             if ("batch".equals(scope) && scopeId != null) {
                 for (String s : scopeId.split(",")) if (!s.trim().isEmpty()) batchSet.add(s.trim());
             }
-            // path -> {fid, size, rel}
-            Map<String, Object[]> out = new LinkedHashMap<String, Object[]>();
-            Set<String> seen = new HashSet<String>();
+            List<String> uniq = new ArrayList<String>(ids.length());
+            Set<String> seen = new HashSet<String>(ids.length() * 2);
             for (int i = 0; i < ids.length(); i++) {
                 String fid = ids.optString(i, "");
-                if (fid.isEmpty() || !seen.add(fid)) continue;
-                try (Cursor c = d.rawQuery("SELECT rel, size, chat_count, locked FROM files WHERE id=?", new String[]{fid})) {
-                    if (!c.moveToFirst()) continue;
-                    String rel = c.getString(0);
-                    long sz = c.getLong(1);
-                    int cc = c.getInt(2);
-                    boolean lk = c.getInt(3) != 0 || lockedSet.contains(rel);
-                    if (lk) continue;
-                    if (skipShared && cc > 1) {
-                        boolean outShared = true;
-                        if ("batch".equals(scope) && !batchSet.isEmpty()) {
-                            outShared = false;
-                            try (Cursor cc2 = d.rawQuery("SELECT chat_id FROM chat_files WHERE file_id=?", new String[]{fid})) {
-                                while (cc2.moveToNext()) if (!batchSet.contains(cc2.getString(0))) { outShared = true; break; }
+                if (!fid.isEmpty() && seen.add(fid)) uniq.add(fid);
+            }
+            // path -> {fid, size, rel}
+            Map<String, Object[]> out = new LinkedHashMap<String, Object[]>();
+            final int CHUNK = 400;
+            for (int off = 0; off < uniq.size(); off += CHUNK) {
+                int end = Math.min(uniq.size(), off + CHUNK);
+                String[] args = uniq.subList(off, end).toArray(new String[0]);
+                List<Object[]> cands = new ArrayList<Object[]>();
+                List<String> checkSharedFids = new ArrayList<String>();
+                try (Cursor c = d.rawQuery("SELECT id, rel, size, chat_count, locked FROM files WHERE id IN (" + placeholders(args.length) + ")", args)) {
+                    while (c.moveToNext()) {
+                        String fid = c.getString(0);
+                        String rel = c.getString(1);
+                        long sz = c.getLong(2);
+                        int cc = c.getInt(3);
+                        boolean lk = c.getInt(4) != 0 || lockedSet.contains(rel);
+                        if (lk) continue;
+                        if (skipShared && cc > 1) {
+                            if ("batch".equals(scope) && !batchSet.isEmpty()) {
+                                checkSharedFids.add(fid);
+                                cands.add(new Object[]{fid, sz, rel, Boolean.TRUE});
                             }
+                            continue;
                         }
-                        if (outShared) continue;
+                        cands.add(new Object[]{fid, sz, rel, Boolean.FALSE});
                     }
+                }
+                Set<String> outSharedSet = new HashSet<String>();
+                if (!checkSharedFids.isEmpty()) {
+                    String[] mArgs = checkSharedFids.toArray(new String[0]);
+                    try (Cursor cc2 = d.rawQuery("SELECT file_id, chat_id FROM chat_files WHERE file_id IN (" + placeholders(mArgs.length) + ")", mArgs)) {
+                        while (cc2.moveToNext()) {
+                            if (!batchSet.contains(cc2.getString(1))) outSharedSet.add(cc2.getString(0));
+                        }
+                    }
+                }
+                for (Object[] item : cands) {
+                    String fid = (String) item[0];
+                    if (Boolean.TRUE.equals(item[3]) && outSharedSet.contains(fid)) continue;
+                    String rel = (String) item[2];
                     String p = root + "/" + rel;
                     if (p.indexOf('\n') >= 0 || p.indexOf('\0') >= 0 || !p.startsWith(root + "/") || p.contains("/../") || p.endsWith("/..")) continue;
-                    out.put(p, new Object[]{fid, sz, rel});
+                    out.put(p, new Object[]{fid, item[1], rel});
                 }
             }
             return out;
@@ -710,20 +757,23 @@ final class CacheStore {
             try {
                 Set<String> affectedMd5s = new HashSet<String>();
                 Set<String> affectedChats = new HashSet<String>();
-                SQLiteStatement delFile = d.compileStatement("DELETE FROM files WHERE id=?");
-                SQLiteStatement delCf = d.compileStatement("DELETE FROM chat_files WHERE file_id=?");
-                for (String fid : removedIds) {
-                    try (Cursor c = d.rawQuery("SELECT md5 FROM files WHERE id=?", new String[]{fid})) {
-                        if (c.moveToFirst()) {
+                List<String> idList = new ArrayList<String>(removedIds);
+                final int CHUNK = 400;
+                for (int off = 0; off < idList.size(); off += CHUNK) {
+                    int end = Math.min(idList.size(), off + CHUNK);
+                    String[] args = idList.subList(off, end).toArray(new String[0]);
+                    String ph = placeholders(args.length);
+                    try (Cursor c = d.rawQuery("SELECT DISTINCT md5 FROM files WHERE md5 != '' AND id IN (" + ph + ")", args)) {
+                        while (c.moveToNext()) {
                             String m = c.isNull(0) ? "" : c.getString(0);
                             if (!m.isEmpty()) affectedMd5s.add(m);
                         }
                     }
-                    try (Cursor c = d.rawQuery("SELECT chat_id FROM chat_files WHERE file_id=?", new String[]{fid})) {
+                    try (Cursor c = d.rawQuery("SELECT DISTINCT chat_id FROM chat_files WHERE file_id IN (" + ph + ")", args)) {
                         while (c.moveToNext()) affectedChats.add(c.getString(0));
                     }
-                    delFile.bindString(1, fid); delFile.executeUpdateDelete();
-                    delCf.bindString(1, fid); delCf.executeUpdateDelete();
+                    d.execSQL("DELETE FROM files WHERE id IN (" + ph + ")", args);
+                    d.execSQL("DELETE FROM chat_files WHERE file_id IN (" + ph + ")", args);
                 }
                 // Repair preview pointers for affected md5s
                 for (String m : affectedMd5s) {

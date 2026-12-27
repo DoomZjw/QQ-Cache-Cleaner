@@ -45,14 +45,47 @@ const state = {
   view: 'home', detailKind: 'chat', chatId: null, chat: null, smartKey: null,
   mode: 'month', qualityFilter: 'all', itemView: LS.get('itemView', 'grid'),
   detailData: null, groups: [], groupByKey: {}, itemsById: {},
-  // Map<fid, sizeBytes> so total selected size stays exact even for off-page group selections
+  // Map<fid, sizeBytes> + incremental running total so selection bar updates in O(1)
   selected: new Map(),
+  selectedBytes: 0,
   groupAutoSel: {}, groupFullSel: {},
-  scanning: false, polling: false, status: null, scanError: '',
+  scanning: false, polling: false, deleting: false, delPolling: false, preparingDel: false,
+  status: null, scanError: '',
   previewIds: [], previewIdx: -1, previewOpen: false, dialogOpen: false,
   dialogPayload: null,
   dark: false, debugLog: false, debugSummary: '', afterScanToast: '', toastTimer: null,
 };
+
+function selectSet(id, size) {
+  const sz = Number(size) || 0;
+  if (state.selected.has(id)) {
+    const prev = state.selected.get(id) || 0;
+    if (prev !== sz) { state.selected.set(id, sz); state.selectedBytes += (sz - prev); }
+    return;
+  }
+  state.selected.set(id, sz);
+  state.selectedBytes += sz;
+  const f = state.itemsById[id];
+  if (f && f._gkey && !f.locked) {
+    const g = state.groupByKey[f._gkey];
+    if (g) g.selCount = (g.selCount || 0) + 1;
+  }
+}
+function selectDelete(id) {
+  if (!state.selected.has(id)) return;
+  state.selectedBytes = Math.max(0, state.selectedBytes - (state.selected.get(id) || 0));
+  state.selected.delete(id);
+  const f = state.itemsById[id];
+  if (f && f._gkey) {
+    const g = state.groupByKey[f._gkey];
+    if (g && g.selCount > 0) g.selCount--;
+  }
+}
+function selectClear() {
+  state.selected.clear();
+  state.selectedBytes = 0;
+  for (const g of state.groups) g.selCount = 0;
+}
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 function fmtBytes(b) {
@@ -414,7 +447,7 @@ function openChat(id) {
   state.batchMode = false; state.selectedChats.clear();
   state.view = 'detail'; state.detailKind = 'chat'; state.chatId = id; state.chat = chat; state.smartKey = null;
   state.mode = 'month'; state.qualityFilter = 'all';
-  state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {}; state.itemsById = {};
+  selectClear(); state.groupAutoSel = {}; state.groupFullSel = {}; state.itemsById = {};
   enterDetailView(chat.name || chat.id);
 }
 
@@ -423,7 +456,7 @@ function openSmart(key) {
   state.batchMode = false; state.selectedChats.clear();
   state.view = 'detail'; state.detailKind = 'smart'; state.chatId = null; state.chat = null; state.smartKey = key;
   state.mode = sd.defaultMode || 'size'; state.qualityFilter = 'all';
-  state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {}; state.itemsById = {};
+  selectClear(); state.groupAutoSel = {}; state.groupFullSel = {}; state.itemsById = {};
   enterDetailView(sd.title);
 }
 
@@ -443,7 +476,7 @@ function enterDetailView(subtitle) {
 function goHome() {
   closePreview(); closeDialog();
   state.view = 'home'; state.chatId = null; state.chat = null; state.smartKey = null;
-  state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {};
+  selectClear(); state.groupAutoSel = {}; state.groupFullSel = {};
   state.groups = []; state.groupByKey = {}; state.itemsById = {};
   document.body.dataset.view = 'home';
   $('#detail-view').classList.add('hidden');
@@ -464,10 +497,19 @@ async function loadDetail() {
     const data = await apiGet(url);
     if (!data || !data.ok) throw new Error((data && data.error) || '加载失败');
     state.detailData = data;
+    state.itemsById = {};
     state.groups = (data.groups || []).map((g) => {
       const items = g.items || [];
-      for (const it of items) state.itemsById[it.id] = it;
-      return { ...g, items, loaded: items.length, open: !!g.open };
+      let selCount = 0, unlockedCount = 0;
+      for (const it of items) {
+        it._gkey = g.key;
+        state.itemsById[it.id] = it;
+        if (!it.locked) {
+          unlockedCount++;
+          if (state.selected.has(it.id)) selCount++;
+        }
+      }
+      return { ...g, items, loaded: items.length, open: !!g.open, selCount, unlockedCount };
     });
     state.groupByKey = {};
     for (const g of state.groups) state.groupByKey[g.key] = g;
@@ -629,9 +671,14 @@ async function fetchMoreGroupItems(key, step, autoSelectNew) {
     if (!r || !r.ok) throw new Error((r && r.error) || '加载失败');
     const items = r.items || [];
     for (const it of items) {
+      it._gkey = key;
       state.itemsById[it.id] = it;
       g.items.push(it);
-      if (autoSelectNew && !it.locked) state.selected.set(it.id, it.size || 0);
+      if (!it.locked) {
+        g.unlockedCount = (g.unlockedCount || 0) + 1;
+        if (autoSelectNew) selectSet(it.id, it.size || 0);
+        else if (state.selected.has(it.id)) g.selCount = (g.selCount || 0) + 1;
+      }
     }
     g.loaded = g.items.length;
     const isGrid = state.itemView === 'grid';
@@ -644,14 +691,15 @@ async function fetchMoreGroupItems(key, step, autoSelectNew) {
       if (rem > 0) { moreBtn.disabled = false; moreBtn.textContent = `显示更多（剩余 ${rem} 项）`; }
       else moreBtn.remove();
     }
-    updateSelectionUI();
+    updateGroupHeaderDom(key);
+    updateSelectionBar();
   } catch (e) {
     if (moreBtn) { moreBtn.disabled = false; moreBtn.textContent = `显示更多（剩余 ${Math.max(0, g.count - g.loaded)} 项）`; }
     toast('加载更多失败：' + (e.message || e));
   }
 }
 
-/* ---------- selection & lock ---------- */
+/* ---------- selection & lock (O(1) targeted DOM updates) ---------- */
 function selectionStats() {
   if (state.view === 'home' && state.batchMode) {
     let count = 0, bytes = 0;
@@ -661,12 +709,10 @@ function selectionStats() {
     }
     return { chatCount: state.selectedChats.size, count, bytes };
   }
-  let bytes = 0;
-  for (const sz of state.selected.values()) bytes += sz || 0;
-  return { chatCount: 0, count: state.selected.size, bytes };
+  return { chatCount: 0, count: state.selected.size, bytes: state.selectedBytes };
 }
 
-function updateSelectionUI() {
+function updateSelectionBar() {
   const st = selectionStats();
   const bar = $('#selection-bar');
   const show = (state.view === 'detail' && st.count > 0) || (state.view === 'home' && state.batchMode);
@@ -681,61 +727,122 @@ function updateSelectionUI() {
     $('#sel-size').textContent = fmtBytes(st.bytes);
     $('#sel-cancel-btn').classList.add('hidden');
   }
-  $('#sel-delete-btn').disabled = st.count === 0;
+  const delBtn = $('#sel-delete-btn');
+  if (delBtn && !state.preparingDel) delBtn.disabled = st.count === 0 || state.deleting;
+  if (state.view === 'detail') {
+    $('#clear-sel-btn').classList.toggle('hidden', state.selected.size === 0);
+    if (state.previewOpen) updatePreviewButtons();
+  }
+}
 
+function updateGroupHeaderDom(key) {
+  const g = state.groupByKey[key]; if (!g) return;
+  const el = $(`#groups .group[data-group="${CSS.escape(key)}"]`); if (!el) return;
+  const loadedSel = g.selCount || 0;
+  const loadedUnlocked = g.unlockedCount || 0;
+  if (state.groupFullSel[key] && loadedUnlocked > 0 && loadedSel < loadedUnlocked) {
+    state.groupFullSel[key] = false;
+  }
+  const fullOn = !!state.groupFullSel[key];
+  const some = !fullOn && loadedSel > 0;
+  const c = el.querySelector('[data-group-check]');
+  if (c) { c.classList.toggle('on', fullOn); c.classList.toggle('partial', some); }
+  const vb = el.querySelector('[data-vis-check]');
+  if (vb) {
+    const on = !!state.groupAutoSel[key];
+    vb.classList.toggle('on', on);
+    vb.textContent = on ? '已显全选 ✓' : '仅选已显';
+  }
+  const sm = el.querySelector('.group-title small');
+  if (sm) {
+    const selHint = fullOn ? ' · 整组已选' : (loadedSel ? ` · 已显选 ${loadedSel}` : '');
+    sm.textContent = `${g.count} 项 · ${fmtBytes(g.bytes)}${selHint}`;
+  }
+}
+
+function updateSingleItemDom(id, lockChanged) {
+  const f = state.itemsById[id];
+  const lk = !!(f && f.locked);
+  const on = !lk && state.selected.has(id);
+  const escId = CSS.escape(id);
+  if (state.itemView === 'grid') {
+    const el = $(`#groups .tile[data-tile="${escId}"]`);
+    if (!el) return;
+    el.classList.toggle('selected', on);
+    if (lockChanged) {
+      el.classList.toggle('locked', lk);
+      const lb = el.querySelector('.tile-lock');
+      if (lb) lb.innerHTML = lk ? ICON_LOCK : ICON_UNLOCK;
+    }
+  } else {
+    const el = $(`#groups .item[data-item="${escId}"]`);
+    if (!el) return;
+    el.classList.toggle('selected', on);
+    const c = el.querySelector('.check');
+    if (c) c.classList.toggle('on', on);
+    if (lockChanged) {
+      el.classList.toggle('locked', lk);
+      const lb = el.querySelector('[data-lock-toggle]');
+      if (lb) lb.innerHTML = lk ? ICON_LOCK : ICON_UNLOCK;
+    }
+  }
+}
+
+function updateGroupItemsDom(key) {
+  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`); if (!sec) return;
+  if (state.itemView === 'grid') {
+    sec.querySelectorAll('.tile').forEach((el) => {
+      const id = el.dataset.tile;
+      const f = state.itemsById[id];
+      const on = !(f && f.locked) && state.selected.has(id);
+      if (el.classList.contains('selected') !== on) el.classList.toggle('selected', on);
+    });
+  } else {
+    sec.querySelectorAll('.item').forEach((el) => {
+      const id = el.dataset.item;
+      const f = state.itemsById[id];
+      const on = !(f && f.locked) && state.selected.has(id);
+      if (el.classList.contains('selected') !== on) {
+        el.classList.toggle('selected', on);
+        const c = el.querySelector('.check'); if (c) c.classList.toggle('on', on);
+      }
+    });
+  }
+  updateGroupHeaderDom(key);
+}
+
+function updateSelectionUI() {
+  updateSelectionBar();
   if (state.view !== 'detail') return;
-  $$('#groups .item').forEach((el) => {
-    const id = el.dataset.item;
-    const f = state.itemsById[id];
-    const lk = !!(f && f.locked);
-    const on = !lk && state.selected.has(id);
-    el.classList.toggle('selected', on);
-    el.classList.toggle('locked', lk);
-    const c = el.querySelector('.check'); if (c) c.classList.toggle('on', on);
-    const lb = el.querySelector('[data-lock-toggle]'); if (lb) lb.innerHTML = lk ? ICON_LOCK : ICON_UNLOCK;
-  });
-  $$('#groups .tile').forEach((el) => {
-    const id = el.dataset.tile;
-    const f = state.itemsById[id];
-    const lk = !!(f && f.locked);
-    const on = !lk && state.selected.has(id);
-    el.classList.toggle('selected', on);
-    el.classList.toggle('locked', lk);
-    const lb = el.querySelector('.tile-lock'); if (lb) lb.innerHTML = lk ? ICON_LOCK : ICON_UNLOCK;
-  });
-  $$('#groups .group').forEach((el) => {
-    const g = state.groupByKey[el.dataset.group]; if (!g) return;
-    const loadedUnlocked = g.items.filter((f) => !f.locked);
-    const loadedSel = loadedUnlocked.reduce((n, f) => n + (state.selected.has(f.id) ? 1 : 0), 0);
-    if (state.groupFullSel[g.key] && loadedUnlocked.length > 0 && loadedSel < loadedUnlocked.length) {
-      state.groupFullSel[g.key] = false;
-    }
-    const fullOn = !!state.groupFullSel[g.key];
-    const some = !fullOn && loadedSel > 0;
-    const c = el.querySelector('[data-group-check]');
-    if (c) { c.classList.toggle('on', fullOn); c.classList.toggle('partial', some); }
-    const vb = el.querySelector('[data-vis-check]');
-    if (vb) {
-      const on = !!state.groupAutoSel[g.key];
-      vb.classList.toggle('on', on);
-      vb.textContent = on ? '已显全选 ✓' : '仅选已显';
-    }
-    const sm = el.querySelector('.group-title small');
-    if (sm) {
-      const selHint = fullOn ? ' · 整组已选' : (loadedSel ? ` · 已显选 ${loadedSel}` : '');
-      sm.textContent = `${g.count} 项 · ${fmtBytes(g.bytes)}${selHint}`;
-    }
-  });
-  $('#clear-sel-btn').classList.toggle('hidden', state.selected.size === 0);
-  if (state.previewOpen) updatePreviewButtons();
+  if (state.itemView === 'grid') {
+    $$('#groups .tile').forEach((el) => {
+      const id = el.dataset.tile;
+      const f = state.itemsById[id];
+      const on = !(f && f.locked) && state.selected.has(id);
+      if (el.classList.contains('selected') !== on) el.classList.toggle('selected', on);
+    });
+  } else {
+    $$('#groups .item').forEach((el) => {
+      const id = el.dataset.item;
+      const f = state.itemsById[id];
+      const on = !(f && f.locked) && state.selected.has(id);
+      if (el.classList.contains('selected') !== on) {
+        el.classList.toggle('selected', on);
+        const c = el.querySelector('.check'); if (c) c.classList.toggle('on', on);
+      }
+    });
+  }
+  for (const g of state.groups) updateGroupHeaderDom(g.key);
 }
 
 function toggleItem(id) {
   const f = state.itemsById[id];
   if (f && f.locked) { toast('该缓存已锁定保护，请先点锁标解锁'); return; }
-  if (state.selected.has(id)) state.selected.delete(id);
-  else state.selected.set(id, f ? (f.size || 0) : 0);
-  updateSelectionUI();
+  if (state.selected.has(id)) selectDelete(id);
+  else selectSet(id, f ? (f.size || 0) : 0);
+  updateSingleItemDom(id, false);
+  if (f && f._gkey) updateGroupHeaderDom(f._gkey);
+  updateSelectionBar();
 }
 
 async function toggleLock(id) {
@@ -744,10 +851,14 @@ async function toggleLock(id) {
   try {
     const r = await apiPost('/api/lock', { id, locked: next });
     if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
+    if (next) selectDelete(id);
     f.locked = next;
-    if (next) state.selected.delete(id);
+    const g = f._gkey ? state.groupByKey[f._gkey] : null;
+    if (g) g.unlockedCount = Math.max(0, (g.unlockedCount || 0) + (next ? -1 : 1));
     if (state.summary) state.summary.lockedCount = r.lockedCount;
-    updateSelectionUI();
+    updateSingleItemDom(id, true);
+    if (f._gkey) updateGroupHeaderDom(f._gkey);
+    updateSelectionBar();
     toast(next ? '已锁定，全选时将自动跳过' : '已解锁', 1600);
   } catch (e) {
     toast('锁定失败：' + (e.message || e));
@@ -763,31 +874,31 @@ async function toggleGroupFull(key) {
     const r = await apiGet(url);
     if (!r || !r.ok) throw new Error((r && r.error) || '查询失败');
     const ids = r.ids || [];
-    const avg = ids.length ? Math.round((r.bytes || 0) / ids.length) : 0;
     if (turningOn) {
       let exactSum = 0, exactCnt = 0;
       for (const fid of ids) {
         const it = state.itemsById[fid];
-        if (it) { state.selected.set(fid, it.size || 0); exactSum += it.size || 0; exactCnt++; }
+        if (it) { selectSet(fid, it.size || 0); exactSum += it.size || 0; exactCnt++; }
       }
       const remCnt = ids.length - exactCnt;
       const remBytes = Math.max(0, (r.bytes || 0) - exactSum);
       const remAvg = remCnt > 0 ? Math.floor(remBytes / remCnt) : 0;
-      let remLeft = remBytes;
+      let remIdx = 0;
       for (const fid of ids) {
         if (!state.itemsById[fid]) {
-          const share = remCnt === 1 ? remLeft : remAvg;
-          state.selected.set(fid, share);
-          remLeft -= share;
+          remIdx++;
+          const share = remIdx === remCnt ? Math.max(0, remBytes - remAvg * (remCnt - 1)) : remAvg;
+          selectSet(fid, share);
         }
       }
       state.groupFullSel[key] = ids.length > 0;
       if (ids.length === 0) toast('该分组内的缓存均已锁定');
     } else {
-      for (const fid of ids) state.selected.delete(fid);
+      for (const fid of ids) selectDelete(fid);
       state.groupFullSel[key] = false;
     }
-    updateSelectionUI();
+    updateGroupItemsDom(key);
+    updateSelectionBar();
   } catch (e) {
     toast('全选失败：' + (e.message || e));
   }
@@ -801,11 +912,12 @@ async function toggleGroupVisible(key) {
   if (nextOn && !g.open) await toggleGroupOpenInPlace(key);
   let lockedSkipped = 0;
   for (const f of g.items) {
-    if (f.locked) { lockedSkipped++; state.selected.delete(f.id); continue; }
-    if (nextOn) state.selected.set(f.id, f.size || 0);
-    else state.selected.delete(f.id);
+    if (f.locked) { lockedSkipped++; selectDelete(f.id); continue; }
+    if (nextOn) selectSet(f.id, f.size || 0);
+    else selectDelete(f.id);
   }
-  updateSelectionUI();
+  updateGroupItemsDom(key);
+  updateSelectionBar();
   if (nextOn && lockedSkipped > 0) toast(`已选当前展开项，自动跳过 ${lockedSkipped} 个已锁定缓存`, 2000);
 }
 
@@ -813,7 +925,7 @@ async function toggleAllCurrent() {
   const turningOn = state.selected.size === 0;
   state.groupAutoSel = {};
   if (!turningOn) {
-    state.selected.clear(); state.groupFullSel = {}; updateSelectionUI(); return;
+    selectClear(); state.groupFullSel = {}; updateSelectionUI(); return;
   }
   try {
     const url = `/api/select-ids?scope=${encodeURIComponent(state.detailKind)}&id=${encodeURIComponent(currentScopeId())}&mode=${encodeURIComponent(state.mode)}&q=${encodeURIComponent(state.qualityFilter)}`;
@@ -823,12 +935,19 @@ async function toggleAllCurrent() {
     let exactSum = 0, exactCnt = 0;
     for (const fid of ids) {
       const it = state.itemsById[fid];
-      if (it) { state.selected.set(fid, it.size || 0); exactSum += it.size || 0; exactCnt++; }
+      if (it) { selectSet(fid, it.size || 0); exactSum += it.size || 0; exactCnt++; }
     }
     const remCnt = ids.length - exactCnt;
     const remBytes = Math.max(0, (r.bytes || 0) - exactSum);
     const remAvg = remCnt > 0 ? Math.floor(remBytes / remCnt) : 0;
-    for (const fid of ids) if (!state.itemsById[fid]) state.selected.set(fid, remAvg);
+    let remIdx = 0;
+    for (const fid of ids) {
+      if (!state.itemsById[fid]) {
+        remIdx++;
+        const share = remIdx === remCnt ? Math.max(0, remBytes - remAvg * (remCnt - 1)) : remAvg;
+        selectSet(fid, share);
+      }
+    }
     for (const g of state.groups) state.groupFullSel[g.key] = true;
     updateSelectionUI();
     if (!ids.length) toast('当前筛选下没有可勾选的未锁定缓存');
@@ -1088,21 +1207,24 @@ function initPreviewGestures() {
   window.addEventListener('resize', () => { if (state.previewOpen) { lbResetZoom(); lbSetTrack(0, false); } });
 }
 
-/* ---------- dialogs (delete / debug / account) ---------- */
+/* ---------- dialogs (delete / progress / debug / account) ---------- */
 async function openDeleteDialog() {
-  let ids = [], scope = state.detailKind, scopeId = currentScopeId() || '';
-  if (state.view === 'home' && state.batchMode) {
-    scope = 'batch'; scopeId = Array.from(state.selectedChats).join(',');
-    try {
+  if (state.preparingDel || state.deleting) return;
+  state.preparingDel = true;
+  const delBtn = $('#sel-delete-btn');
+  const prevLabel = delBtn ? delBtn.textContent : '清理所选';
+  if (delBtn) { delBtn.disabled = true; delBtn.textContent = '统计中…'; }
+  try {
+    let ids = [], scope = state.detailKind, scopeId = currentScopeId() || '';
+    if (state.view === 'home' && state.batchMode) {
+      scope = 'batch'; scopeId = Array.from(state.selectedChats).join(',');
       const r = await apiGet(`/api/select-ids?scope=batch&id=${encodeURIComponent(scopeId)}`);
       if (!r || !r.ok) throw new Error((r && r.error) || '查询失败');
       ids = r.ids || [];
-    } catch (e) { toast('查询选中聊天失败：' + (e.message || e)); return; }
-  } else {
-    ids = Array.from(state.selected.keys());
-  }
-  if (!ids.length) { toast('没有可清理的未锁定缓存'); return; }
-  try {
+    } else {
+      ids = Array.from(state.selected.keys());
+    }
+    if (!ids.length) { toast('没有可清理的未锁定缓存'); return; }
     const sum = await apiPost('/api/summarize-delete', { ids, scope, scopeId });
     if (!sum || !sum.ok) throw new Error((sum && sum.error) || '统计失败');
     if (!sum.count) { toast('所选缓存已锁定或已不存在'); return; }
@@ -1113,7 +1235,34 @@ async function openDeleteDialog() {
     document.body.classList.add('modal-open');
   } catch (e) {
     toast('准备清理失败：' + (e.message || e));
+  } finally {
+    state.preparingDel = false;
+    if (delBtn) { delBtn.textContent = prevLabel; delBtn.disabled = selectionStats().count === 0 || state.deleting; }
   }
+}
+
+function renderDeleteProgress(st) {
+  const total = Math.max(0, Number(st.total) || 0);
+  const done = Math.max(0, Number(st.done) || 0);
+  const bytes = Math.max(0, Number(st.bytes) || 0);
+  const phase = st.phase || '正在清理缓存…';
+  const indet = total === 0 || phase.includes('索引') || phase.includes('准备') || phase.includes('校验');
+  const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+  const bar = $('#del-prog-bar');
+  if (bar) {
+    bar.classList.toggle('indet', indet);
+    const fill = $('#del-prog-fill');
+    if (fill) fill.style.width = indet ? '' : `${pct}%`;
+    const phEl = $('#del-prog-phase'); if (phEl) phEl.textContent = phase;
+    const cntEl = $('#del-prog-cnt'); if (cntEl) cntEl.textContent = total > 0 ? `${done.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 项 (${pct}%)` : '准备中…';
+    const szEl = $('#del-prog-bytes'); if (szEl) szEl.textContent = `已释放 ${fmtBytes(bytes)}`;
+    return;
+  }
+  $('#dialog-box').innerHTML = `<div class="del-prog-head"><span class="spinner accent"></span><h3>正在清理缓存</h3></div>
+    <p id="del-prog-phase">${esc(phase)}</p>
+    <div id="del-prog-bar" class="del-prog-bar ${indet ? 'indet' : ''}"><div id="del-prog-fill" class="del-prog-fill" style="${indet ? '' : 'width:' + pct + '%'}"></div></div>
+    <div class="del-prog-meta"><b id="del-prog-cnt">${total > 0 ? `${done.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 项 (${pct}%)` : '准备中…'}</b><span id="del-prog-bytes">已释放 ${fmtBytes(bytes)}</span></div>
+    <p style="margin-top:10px;font-size:11.5px">清理进行中，请稍候不要关闭应用…</p>`;
 }
 
 function renderDeleteDialog() {
@@ -1186,7 +1335,8 @@ function openAccountDialog() {
   $('#dialog').classList.remove('hidden');
   document.body.classList.add('modal-open');
 }
-function closeDialog() {
+function closeDialog(force) {
+  if (state.deleting && !force) return;
   if (!state.dialogOpen && $('#dialog').classList.contains('hidden')) return;
   state.dialogOpen = false; state.dialogPayload = null;
   $('#dialog').classList.add('hidden');
@@ -1195,24 +1345,60 @@ function closeDialog() {
 
 async function confirmDelete() {
   const dp = state.dialogPayload;
-  if (!dp) { closeDialog(); return; }
-  const { ids, skipShared, scope, scopeId } = dp;
-  closeDialog();
-  toast('正在清理…', 6000);
+  if (!dp || state.deleting) { if (!state.deleting) closeDialog(); return; }
+  const { ids, skipShared, scope, scopeId, sum } = dp;
+  state.deleting = true;
+  state.dialogPayload = null;
+  state.dialogOpen = true;
+  $('#dialog').classList.remove('hidden');
+  document.body.classList.add('modal-open');
+  renderDeleteProgress({ phase: '正在启动清理任务…', total: sum ? sum.count : ids.length, done: 0, bytes: 0 });
   try {
     const r = await apiPost('/api/delete', { ids, skipShared, scope, scopeId });
-    if (!r || !r.ok) throw new Error((r && r.error) || '清理失败');
-    state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {};
-    state.selectedChats.clear(); state.batchMode = false;
-    if (r.summary) {
-      applySummary(r.summary);
-      toast(`已清理 ${r.deleted} 项，释放 ${fmtBytes(r.bytes || 0)}`, 2800);
-    } else {
-      state.afterScanToast = `已清理 ${r.deleted} 项，释放 ${fmtBytes(r.bytes || 0)}`;
-      await startScan();
-    }
+    if (!r || !r.ok) throw new Error((r && r.error) || '无法启动清理');
+    pollDelete();
   } catch (e) {
+    state.deleting = false;
+    closeDialog(true);
     toast('清理失败：' + (e.message || e), 3800);
+  }
+}
+
+async function pollDelete() {
+  if (state.delPolling) return;
+  state.delPolling = true;
+  try {
+    for (let i = 0; i < 7200; i++) {
+      const st = await apiGet('/api/delete-status').catch(() => null);
+      if (!st) { await sleep(350); continue; }
+      if (st.running) {
+        state.deleting = true;
+        renderDeleteProgress(st);
+        await sleep(220);
+        continue;
+      }
+      state.deleting = false;
+      closeDialog(true);
+      if (st.error) {
+        toast('清理失败：' + st.error, 4000);
+        return;
+      }
+      const res = st.result || st;
+      selectClear(); state.groupAutoSel = {}; state.groupFullSel = {};
+      state.selectedChats.clear(); state.batchMode = false;
+      if (res.summary) {
+        applySummary(res.summary);
+        toast(`已清理 ${res.deleted || 0} 项，释放 ${fmtBytes(res.bytes || 0)}`, 3000);
+      } else {
+        state.afterScanToast = `已清理 ${res.deleted || 0} 项，释放 ${fmtBytes(res.bytes || 0)}`;
+        await startScan();
+      }
+      return;
+    }
+    state.deleting = false;
+    closeDialog(true);
+  } finally {
+    state.delPolling = false;
   }
 }
 
@@ -1300,10 +1486,11 @@ function bindEvents() {
   });
 
   $('#select-all-btn').addEventListener('click', toggleAllCurrent);
-  $('#clear-sel-btn').addEventListener('click', () => { state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {}; updateSelectionUI(); });
+  $('#clear-sel-btn').addEventListener('click', () => { selectClear(); state.groupAutoSel = {}; state.groupFullSel = {}; updateSelectionUI(); });
   $('#sel-delete-btn').addEventListener('click', openDeleteDialog);
 
   $('#dialog').addEventListener('click', async (e) => {
+    if (state.deleting) return;
     if (e.target === $('#dialog') || e.target.closest('#dialog-cancel')) { closeDialog(); return; }
     if (e.target.closest('#dialog-confirm')) { confirmDelete(); return; }
     if (e.target.closest('#debug-toggle-sw')) {
@@ -1404,6 +1591,7 @@ function bindEvents() {
 }
 
 window.qqcacheBack = function () {
+  if (state.deleting) return true;
   if (state.previewOpen) { closePreview(); return true; }
   if (state.dialogOpen) { closeDialog(); return true; }
   if (state.view === 'detail') { goHome(); return true; }
@@ -1431,6 +1619,15 @@ async function boot() {
     setScanBanner(st.phase || '正在扫描…', statusDetail(st));
     updateScanUI();
     pollScan();
+  }
+  const dst = await apiGet('/api/delete-status').catch(() => null);
+  if (dst && dst.running) {
+    state.deleting = true;
+    state.dialogOpen = true;
+    $('#dialog').classList.remove('hidden');
+    document.body.classList.add('modal-open');
+    renderDeleteProgress(dst);
+    pollDelete();
   }
   try { sum = await apiGet('/api/index'); } catch (e) {}
   if (sum && !sum.empty) applySummary(sum);

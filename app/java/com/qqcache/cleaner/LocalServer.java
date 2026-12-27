@@ -243,6 +243,7 @@ final class LocalServer {
             if ("/api/scan".equals(path)) {
                 JSONObject o = new JSONObject();
                 if (CacheScanner.RUNNING.get()) { o.put("started", false); o.put("error", "正在扫描中"); }
+                else if (CacheScanner.DEL_RUNNING.get()) { o.put("started", false); o.put("error", "正在清理缓存，请等待清理完成"); }
                 else {
                     String uin = "";
                     boolean fast = false;
@@ -260,14 +261,27 @@ final class LocalServer {
             if ("/api/delete".equals(path)) {
                 JSONObject o = new JSONObject();
                 try {
-                    JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
-                    JSONObject r = CacheScanner.deleteFiles(ctx, req.optJSONArray("ids"),
-                            req.optBoolean("skipShared", false), req.optString("scope", ""), req.optString("scopeId", ""));
-                    json(out, 200, r.toString());
+                    if (CacheScanner.DEL_RUNNING.get()) {
+                        o.put("ok", true); o.put("started", false); o.put("running", true);
+                    } else if (CacheScanner.RUNNING.get()) {
+                        o.put("ok", false); o.put("error", "正在扫描中，请稍后再清理");
+                    } else {
+                        JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                        boolean started = CacheScanner.startDelete(ctx, req.optJSONArray("ids"),
+                                req.optBoolean("skipShared", false), req.optString("scope", ""), req.optString("scopeId", ""));
+                        o.put("ok", started); o.put("started", started);
+                        if (!started) o.put("error", "无法启动清理任务");
+                    }
+                    json(out, 200, o.toString());
                 } catch (Exception e) {
                     o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
                     json(out, 200, o.toString());
                 }
+                return;
+            }
+            if ("/api/delete-status".equals(path)) {
+                try { json(out, 200, CacheScanner.getDeleteStatus().toString()); }
+                catch (Exception e) { json(out, 200, "{\"running\":false,\"error\":\"status error\"}"); }
                 return;
             }
             if ("/api/debug".equals(path)) {
