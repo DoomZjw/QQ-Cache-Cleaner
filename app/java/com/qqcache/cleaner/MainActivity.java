@@ -133,6 +133,29 @@ public final class MainActivity extends Activity {
                 } catch (Exception e) { Toast.makeText(MainActivity.this, "无法打开保存对话框", Toast.LENGTH_SHORT).show(); }
             });
         }
+        @JavascriptInterface public void openExternalVideo(final String fileId) {
+            new Thread(() -> {
+                try {
+                    String[] mp = CacheStore.resolveMediaPath(MainActivity.this, fileId, true, true);
+                    if (mp == null) throw new RuntimeException("找不到视频文件");
+                    long sz = 0; try { sz = Long.parseLong(mp[2]); } catch (Exception ignored) {}
+                    CacheScanner.preparePreviewVideo(MainActivity.this, mp[1], sz);
+                    runOnUiThread(() -> {
+                        try {
+                            Uri uri = Uri.parse("content://" + VideoProvider.AUTHORITY + "/preview.mp4");
+                            Intent vi = new Intent(Intent.ACTION_VIEW);
+                            vi.setDataAndType(uri, "video/mp4");
+                            vi.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(vi, "选择播放器观看视频"));
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "无法调用外部播放器: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                } catch (Exception e) {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "准备视频失败: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                }
+            }, "qqcache-extvid").start();
+        }
     }
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
@@ -179,6 +202,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         CacheScanner.clearPreviewVideo(this);
+        CacheStore.closeDb();
         if (server != null) server.stop();
         super.onDestroy();
     }

@@ -396,38 +396,46 @@ final class QqParser {
         String sql = "select "
                 + (has40021 ? "\"40021\"" : "''") + ","
                 + (has40030 ? "\"40030\"" : "''") + ","
-                + "\"40800\","
-                + (has40900 ? "\"40900\"" : "NULL")
-                + " from \"" + table + "\"";
+                + "case when length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
+                + (has40900 ? "case when length(\"40900\") <= 1500000 then \"40900\" else NULL end" : "NULL")
+                + " from \"" + table + "\" where \"40800\" is not null and length(\"40800\") > 8";
         Cursor q = null;
+        Map<String, ChatRefs> map = new LinkedHashMap<String, ChatRefs>();
+        int rows = 0;
         try {
             q = nt.rawQuery(sql, null);
-            Map<String, ChatRefs> map = new LinkedHashMap<String, ChatRefs>();
             while (q.moveToNext()) {
-                byte[] blob = q.isNull(2) ? null : q.getBlob(2);
-                if (blob == null || blob.length == 0) continue;
-                String gid = q.isNull(0) ? "" : q.getString(0);
-                if (gid.isEmpty() && !q.isNull(1)) gid = q.getString(1);
-                if (gid == null || gid.isEmpty()) continue;
-                String id = namePrefix.isEmpty() ? gid : ("discuss_" + gid);
-                ChatRefs cr = map.get(id);
-                if (cr == null) {
-                    cr = new ChatRefs(id, chatType);
-                    String gn = groupNames.containsKey(gid) ? groupNames.get(gid) : "";
-                    cr.name = (gn == null || gn.isEmpty()) ? (namePrefix + gid) : gn;
-                    cr.memberCount = memberCounts.containsKey(gid) ? memberCounts.get(gid) : 0;
-                    map.put(id, cr);
-                }
-                byte[] fwd = q.isNull(3) ? null : q.getBlob(3);
-                scanMsgBody(blob, fwd, cr, res);
+                rows++;
+                try {
+                    byte[] blob = q.isNull(2) ? null : q.getBlob(2);
+                    if (blob == null || blob.length == 0) continue;
+                    String gid = q.isNull(0) ? "" : q.getString(0);
+                    if (gid.isEmpty() && !q.isNull(1)) gid = q.getString(1);
+                    if (gid == null || gid.isEmpty()) continue;
+                    String id = namePrefix.isEmpty() ? gid : ("discuss_" + gid);
+                    ChatRefs cr = map.get(id);
+                    if (cr == null) {
+                        cr = new ChatRefs(id, chatType);
+                        String gn = groupNames.containsKey(gid) ? groupNames.get(gid) : "";
+                        cr.name = (gn == null || gn.isEmpty()) ? (namePrefix + gid) : gn;
+                        cr.memberCount = memberCounts.containsKey(gid) ? memberCounts.get(gid) : 0;
+                        map.put(id, cr);
+                    }
+                    byte[] fwd = q.isNull(3) ? null : q.getBlob(3);
+                    scanMsgBody(blob, fwd, cr, res);
+                } catch (Exception ignoredRow) {}
             }
+        } catch (Exception e) {
+            CacheScanner.log("解析表 " + table + " 中断(已读 " + rows + " 行): " + e.getMessage());
+        } finally {
+            if (q != null) try { q.close(); } catch (Exception ignored) {}
             for (ChatRefs cr : map.values()) {
                 if (!cr.images.isEmpty() || !cr.videos.isEmpty() || !cr.pendingResids.isEmpty() || !cr.pendingPreviews.isEmpty()) {
                     res.chats.add(cr);
                 }
             }
-        } catch (Exception ignored) {
-        } finally { if (q != null) try { q.close(); } catch (Exception ignored) {} }
+            if (rows > 0) CacheScanner.log("表 " + table + ": " + rows + " 行 -> " + map.size() + " 会话");
+        }
     }
 
     private static void parseC2cTable(SQLiteDatabase nt, String table, String idPrefix, String namePrefix,
@@ -451,64 +459,72 @@ final class QqParser {
                 + (has40033 ? "\"40033\"" : "''") + ","
                 + (has40090 ? "\"40090\"" : "''") + ","
                 + (has40093 ? "\"40093\"" : "''") + ","
-                + "\"40800\","
-                + (has40900 ? "\"40900\"" : "NULL")
-                + " from \"" + table + "\"";
+                + "case when length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
+                + (has40900 ? "case when length(\"40900\") <= 1500000 then \"40900\" else NULL end" : "NULL")
+                + " from \"" + table + "\" where \"40800\" is not null and length(\"40800\") > 8";
         Cursor q = null;
+        Map<String, ChatRefs> map = new LinkedHashMap<String, ChatRefs>();
+        int rows = 0;
         try {
             q = nt.rawQuery(sql, null);
-            Map<String, ChatRefs> map = new LinkedHashMap<String, ChatRefs>();
             while (q.moveToNext()) {
-                byte[] blob = q.isNull(7) ? null : q.getBlob(7);
-                if (blob == null || blob.length == 0) continue;
-                long dir = q.isNull(0) ? 0 : q.getLong(0);
-                String sUid = q.isNull(1) ? "" : q.getString(1);
-                String peerUid = q.isNull(2) ? "" : q.getString(2);
-                String peerUin = q.isNull(3) ? "" : q.getString(3);
-                String sUin = q.isNull(4) ? "" : q.getString(4);
-                if ("0".equals(peerUin)) peerUin = "";
-                if ("0".equals(sUin)) sUin = "";
-                boolean isSelf = (!selfUin.isEmpty() && sUin.equals(selfUin)) || (!selfUid.isEmpty() && sUid.equals(selfUid)) || dir == 1 || dir == 2;
-                if (peerUin.isEmpty() && !peerUid.isEmpty()) {
-                    String[] info = profilesByUid.get(peerUid);
-                    if (info != null && info[0] != null && !info[0].isEmpty() && !"0".equals(info[0])) peerUin = info[0];
-                }
-                if (peerUin.isEmpty() && !isSelf && !sUin.isEmpty()) peerUin = sUin;
-                if (peerUid.isEmpty() && !isSelf && !sUid.isEmpty()) peerUid = sUid;
-                String key = !peerUin.isEmpty() ? peerUin : peerUid;
-                if (key.isEmpty()) continue;
-                String cid = idPrefix + key;
-                ChatRefs cr = map.get(cid);
-                if (cr == null) {
-                    cr = new ChatRefs(cid, "c2c");
-                    cr.peerUin = peerUin;
-                    cr.memberCount = 2;
-                    String[] info = !peerUin.isEmpty() ? profilesByUin.get(peerUin) : profilesByUid.get(peerUid);
-                    if (info == null && !peerUid.isEmpty()) info = profilesByUid.get(peerUid);
-                    if (info != null) {
-                        if (info[3] != null && !info[3].trim().isEmpty()) cr.name = info[3].trim();
-                        else if (info[2] != null && !info[2].trim().isEmpty()) cr.name = info[2].trim();
+                rows++;
+                try {
+                    byte[] blob = q.isNull(7) ? null : q.getBlob(7);
+                    if (blob == null || blob.length == 0) continue;
+                    long dir = q.isNull(0) ? 0 : q.getLong(0);
+                    String sUid = q.isNull(1) ? "" : q.getString(1);
+                    String peerUid = q.isNull(2) ? "" : q.getString(2);
+                    String peerUin = q.isNull(3) ? "" : q.getString(3);
+                    String sUin = q.isNull(4) ? "" : q.getString(4);
+                    if ("0".equals(peerUin)) peerUin = "";
+                    if ("0".equals(sUin)) sUin = "";
+                    boolean isSelf = (!selfUin.isEmpty() && sUin.equals(selfUin)) || (!selfUid.isEmpty() && sUid.equals(selfUid)) || dir == 1 || dir == 2;
+                    if (peerUin.isEmpty() && !peerUid.isEmpty()) {
+                        String[] info = profilesByUid.get(peerUid);
+                        if (info != null && info[0] != null && !info[0].isEmpty() && !"0".equals(info[0])) peerUin = info[0];
                     }
-                    map.put(cid, cr);
-                }
-                if (cr.peerUin.isEmpty() && !peerUin.isEmpty()) cr.peerUin = peerUin;
-                if (cr.name.isEmpty() && !isSelf) {
-                    String card = q.isNull(5) ? "" : q.getString(5);
-                    String nick = q.isNull(6) ? "" : q.getString(6);
-                    String cand = !card.trim().isEmpty() ? card.trim() : nick.trim();
-                    if (!cand.isEmpty()) cr.name = cand;
-                }
-                byte[] fwd = q.isNull(8) ? null : q.getBlob(8);
-                scanMsgBody(blob, fwd, cr, res);
+                    if (peerUin.isEmpty() && !isSelf && !sUin.isEmpty()) peerUin = sUin;
+                    if (peerUid.isEmpty() && !isSelf && !sUid.isEmpty()) peerUid = sUid;
+                    String key = !peerUin.isEmpty() ? peerUin : peerUid;
+                    if (key.isEmpty()) continue;
+                    String cid = idPrefix + key;
+                    ChatRefs cr = map.get(cid);
+                    if (cr == null) {
+                        cr = new ChatRefs(cid, "c2c");
+                        cr.peerUin = peerUin;
+                        cr.memberCount = 2;
+                        String[] info = !peerUin.isEmpty() ? profilesByUin.get(peerUin) : profilesByUid.get(peerUid);
+                        if (info == null && !peerUid.isEmpty()) info = profilesByUid.get(peerUid);
+                        if (info != null) {
+                            if (info[3] != null && !info[3].trim().isEmpty()) cr.name = info[3].trim();
+                            else if (info[2] != null && !info[2].trim().isEmpty()) cr.name = info[2].trim();
+                        }
+                        map.put(cid, cr);
+                    }
+                    if (cr.peerUin.isEmpty() && !peerUin.isEmpty()) cr.peerUin = peerUin;
+                    if (cr.name.isEmpty() && !isSelf) {
+                        String card = q.isNull(5) ? "" : q.getString(5);
+                        String nick = q.isNull(6) ? "" : q.getString(6);
+                        String cand = !card.trim().isEmpty() ? card.trim() : nick.trim();
+                        if (!cand.isEmpty()) cr.name = cand;
+                    }
+                    byte[] fwd = q.isNull(8) ? null : q.getBlob(8);
+                    scanMsgBody(blob, fwd, cr, res);
+                } catch (Exception ignoredRow) {}
             }
+        } catch (Exception e) {
+            CacheScanner.log("解析表 " + table + " 中断(已读 " + rows + " 行): " + e.getMessage());
+        } finally {
+            if (q != null) try { q.close(); } catch (Exception ignored) {}
             for (ChatRefs cr : map.values()) {
                 if (cr.images.isEmpty() && cr.videos.isEmpty() && cr.pendingResids.isEmpty() && cr.pendingPreviews.isEmpty()) continue;
                 String base = !cr.name.isEmpty() ? cr.name : (!cr.peerUin.isEmpty() ? cr.peerUin : cr.id);
                 cr.name = namePrefix.isEmpty() ? base : (namePrefix + base);
                 res.chats.add(cr);
             }
-        } catch (Exception ignored) {
-        } finally { if (q != null) try { q.close(); } catch (Exception ignored) {} }
+            if (rows > 0) CacheScanner.log("表 " + table + ": " + rows + " 行 -> " + map.size() + " 会话");
+        }
     }
 
     private static void parseDatalineTable(SQLiteDatabase nt, Result res) {
@@ -516,20 +532,27 @@ final class QqParser {
         if (!hasColumn(nt, table, "40800")) return;
         boolean has40900 = hasColumn(nt, table, "40900");
         Cursor q = null;
+        ChatRefs cr = new ChatRefs("dataline", "c2c");
+        cr.name = "我的电脑 / 设备传文件";
         try {
-            q = nt.rawQuery("select \"40800\"," + (has40900 ? "\"40900\"" : "NULL") + " from \"" + table + "\"", null);
-            ChatRefs cr = new ChatRefs("dataline", "c2c");
-            cr.name = "我的电脑 / 设备传文件";
+            q = nt.rawQuery("select case when length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
+                    + (has40900 ? "case when length(\"40900\") <= 1500000 then \"40900\" else NULL end" : "NULL")
+                    + " from \"" + table + "\" where \"40800\" is not null and length(\"40800\") > 8", null);
             while (q.moveToNext()) {
-                byte[] blob = q.isNull(0) ? null : q.getBlob(0);
-                byte[] fwd = q.isNull(1) ? null : q.getBlob(1);
-                scanMsgBody(blob, fwd, cr, res);
+                try {
+                    byte[] blob = q.isNull(0) ? null : q.getBlob(0);
+                    byte[] fwd = q.isNull(1) ? null : q.getBlob(1);
+                    scanMsgBody(blob, fwd, cr, res);
+                } catch (Exception ignoredRow) {}
             }
+        } catch (Exception e) {
+            CacheScanner.log("解析表 " + table + " 中断: " + e.getMessage());
+        } finally {
+            if (q != null) try { q.close(); } catch (Exception ignored) {}
             if (!cr.images.isEmpty() || !cr.videos.isEmpty() || !cr.pendingResids.isEmpty() || !cr.pendingPreviews.isEmpty()) {
                 res.chats.add(cr);
             }
-        } catch (Exception ignored) {
-        } finally { if (q != null) try { q.close(); } catch (Exception ignored) {} }
+        }
     }
 
     private static boolean hasColumn(SQLiteDatabase db, String table, String col) {

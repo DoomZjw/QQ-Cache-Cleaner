@@ -23,7 +23,7 @@ import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Localhost-only server: WebView assets + scan/delete/preview/video/debug APIs. Requires per-launch token cookie. */
+/** Localhost-only server: WebView assets + SQLite-backed paginated cache/lock/delete/preview/video/debug APIs. */
 final class LocalServer {
     private final Context ctx;
     private final ServerSocket server;
@@ -112,6 +112,10 @@ final class LocalServer {
         return "";
     }
 
+    private static int intParam(String query, String key, int def) {
+        try { String v = param(query, key); return v.isEmpty() ? def : Integer.parseInt(v); } catch (Exception e) { return def; }
+    }
+
     private void handle(Socket sock) {
         try (Socket s = sock; InputStream in = s.getInputStream(); OutputStream out = s.getOutputStream()) {
             ByteArrayOutputStream head = new ByteArrayOutputStream();
@@ -137,7 +141,7 @@ final class LocalServer {
                 int k = lines[i].indexOf(':'); if (k > 0) headers.put(lines[i].substring(0, k).trim().toLowerCase(Locale.US), lines[i].substring(k + 1).trim());
             }
             int clen = 0; try { clen = Integer.parseInt(headers.getOrDefault("content-length", "0")); } catch (Exception e) {}
-            if (clen > 4 * 1024 * 1024) { send(out, 413, "text/plain", "too large".getBytes(StandardCharsets.UTF_8), null); return; }
+            if (clen > 16 * 1024 * 1024) { send(out, 413, "text/plain", "too large".getBytes(StandardCharsets.UTF_8), null); return; }
             byte[] body = new byte[clen];
             int rd = 0; while (rd < clen) { int n = in.read(body, rd, clen - rd); if (n <= 0) break; rd += n; }
 
@@ -160,15 +164,81 @@ final class LocalServer {
                 o.put("error", CacheScanner.lastError == null ? JSONObject.NULL : CacheScanner.lastError);
                 o.put("log", new JSONArray(CacheScanner.LOG));
                 o.put("debugLog", CacheScanner.debugEnabled(ctx));
-                JSONObject idx = CacheScanner.loadIndex(ctx);
-                o.put("hasIndex", idx != null);
-                o.put("scannedAt", idx == null ? 0 : idx.optLong("scannedAt", 0));
+                o.put("hasIndex", CacheStore.hasValidIndex(ctx));
                 json(out, 200, o.toString()); return;
             }
             if ("/api/index".equals(path)) {
-                JSONObject idx = CacheScanner.loadIndex(ctx);
-                if (idx == null) json(out, 200, "{\"empty\":true}"); else json(out, 200, idx.toString());
+                try {
+                    JSONObject sum = CacheStore.getSummary(ctx);
+                    if (sum == null) json(out, 200, "{\"empty\":true}"); else json(out, 200, sum.toString());
+                } catch (Exception e) {
+                    json(out, 200, "{\"empty\":true}");
+                }
                 return;
+            }
+            if ("/api/detail".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    o = CacheStore.getDetail(ctx, param(query, "scope"), param(query, "id"),
+                            param(query, "mode"), param(query, "q"), intParam(query, "limit", 24));
+                    o.put("ok", true);
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/group-items".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    o = CacheStore.getGroupItems(ctx, param(query, "scope"), param(query, "id"),
+                            param(query, "mode"), param(query, "q"), param(query, "group"),
+                            intParam(query, "offset", 0), intParam(query, "limit", 36));
+                    o.put("ok", true);
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/select-ids".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    o = CacheStore.getSelectableIds(ctx, param(query, "scope"), param(query, "id"),
+                            param(query, "mode"), param(query, "q"), param(query, "group"));
+                    o.put("ok", true);
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/file".equals(path)) {
+                try {
+                    JSONObject info = CacheStore.getFileInfo(ctx, param(query, "id"));
+                    if (info == null) json(out, 404, "{\"ok\":false}");
+                    else { info.put("ok", true); json(out, 200, info.toString()); }
+                } catch (Exception e) {
+                    json(out, 500, "{\"ok\":false}");
+                }
+                return;
+            }
+            if ("/api/lock".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                    o = CacheStore.setLocked(ctx, req.optString("id", ""), req.optBoolean("locked", true));
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
+            }
+            if ("/api/summarize-delete".equals(path)) {
+                JSONObject o = new JSONObject();
+                try {
+                    JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
+                    o = CacheStore.summarizeSelection(ctx, req.optJSONArray("ids"), req.optString("scope", ""), req.optString("scopeId", ""));
+                } catch (Exception e) {
+                    o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
+                }
+                json(out, 200, o.toString()); return;
             }
             if ("/api/scan".equals(path)) {
                 JSONObject o = new JSONObject();
@@ -191,8 +261,8 @@ final class LocalServer {
                 JSONObject o = new JSONObject();
                 try {
                     JSONObject req = new JSONObject(new String(body, StandardCharsets.UTF_8));
-                    JSONArray ids = req.optJSONArray("ids");
-                    JSONObject r = CacheScanner.deleteFiles(ctx, ids);
+                    JSONObject r = CacheScanner.deleteFiles(ctx, req.optJSONArray("ids"),
+                            req.optBoolean("skipShared", false), req.optString("scope", ""), req.optString("scopeId", ""));
                     json(out, 200, r.toString());
                 } catch (Exception e) {
                     o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
@@ -207,20 +277,12 @@ final class LocalServer {
                         JSONObject req = body.length > 0 ? new JSONObject(new String(body, StandardCharsets.UTF_8)) : new JSONObject();
                         if (req.has("enabled")) CacheScanner.setDebugEnabled(ctx, req.optBoolean("enabled", false));
                         String act = req.optString("action", "");
-                        if ("probe".equals(act)) {
-                            o.put("summary", DebugReport.buildSummary(ctx, true));
-                        } else if ("clear".equals(act)) {
-                            CacheScanner.deleteTree(CacheScanner.debugDir(ctx));
-                            o.put("summary", DebugReport.buildSummary(ctx, false));
-                        } else {
-                            o.put("summary", DebugReport.buildSummary(ctx, false));
-                        }
-                        o.put("ok", true);
-                        o.put("enabled", CacheScanner.debugEnabled(ctx));
+                        if ("probe".equals(act)) o.put("summary", DebugReport.buildSummary(ctx, true));
+                        else if ("clear".equals(act)) { CacheScanner.deleteTree(CacheScanner.debugDir(ctx)); o.put("summary", DebugReport.buildSummary(ctx, false)); }
+                        else o.put("summary", DebugReport.buildSummary(ctx, false));
+                        o.put("ok", true); o.put("enabled", CacheScanner.debugEnabled(ctx));
                     } else {
-                        o.put("ok", true);
-                        o.put("enabled", CacheScanner.debugEnabled(ctx));
-                        o.put("summary", DebugReport.buildSummary(ctx, false));
+                        o.put("ok", true); o.put("enabled", CacheScanner.debugEnabled(ctx)); o.put("summary", DebugReport.buildSummary(ctx, false));
                     }
                 } catch (Exception e) {
                     o.put("ok", false); o.put("error", e.getMessage() == null ? e.toString() : e.getMessage());
@@ -242,15 +304,9 @@ final class LocalServer {
                 try {
                     String id = param(query, "id");
                     boolean full = "1".equals(param(query, "full"));
-                    JSONObject idx = CacheScanner.loadIndex(ctx);
-                    if (idx == null) { send(out, 404, "text/plain", "no index".getBytes(StandardCharsets.UTF_8), null); return; }
-                    JSONObject files = idx.optJSONObject("files");
-                    JSONObject item = files == null ? null : files.optJSONObject(id);
-                    if (item == null) { send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return; }
-                    String pid = full ? item.optString("fullPreview", item.optString("preview", id)) : item.optString("preview", id);
-                    JSONObject pf = files.optJSONObject(pid);
-                    if (pf == null) pf = item;
-                    String root = idx.optString("root", ""), p = CacheScanner.filePath(root, pf);
+                    String[] mp = CacheStore.resolveMediaPath(ctx, id, full, false);
+                    if (mp == null) { send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return; }
+                    String root = mp[0], p = mp[1];
                     if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
                     byte[] bytes = CacheScanner.rootReadFile(p);
                     send(out, 200, sniffMime(bytes), bytes, "Cache-Control: private, max-age=300\r\n");
@@ -267,18 +323,12 @@ final class LocalServer {
             if ("/api/video".equals(path)) {
                 try {
                     String id = param(query, "id");
-                    JSONObject idx = CacheScanner.loadIndex(ctx);
-                    if (idx == null) { send(out, 404, "text/plain", "no index".getBytes(StandardCharsets.UTF_8), null); return; }
-                    JSONObject files = idx.optJSONObject("files");
-                    JSONObject item = files == null ? null : files.optJSONObject(id);
-                    if (item == null || !"video".equals(CacheScanner.fileKind(item))) {
-                        send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return;
-                    }
-                    String root = idx.optString("root", ""), p = CacheScanner.filePath(root, item);
-                    if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) {
-                        send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return;
-                    }
-                    File vf = CacheScanner.preparePreviewVideo(ctx, p, item.optLong("size", 0));
+                    String[] mp = CacheStore.resolveMediaPath(ctx, id, true, true);
+                    if (mp == null) { send(out, 404, "text/plain", "not found".getBytes(StandardCharsets.UTF_8), null); return; }
+                    String root = mp[0], p = mp[1];
+                    long sz = 0; try { sz = Long.parseLong(mp[2]); } catch (Exception ignored) {}
+                    if (p.isEmpty() || !p.startsWith(root + "/") || p.contains("/../")) { send(out, 403, "text/plain", "forbidden".getBytes(StandardCharsets.UTF_8), null); return; }
+                    File vf = CacheScanner.preparePreviewVideo(ctx, p, sz);
                     sendFileWithRange(out, vf, "video/mp4", headers, method);
                 } catch (Exception e) {
                     String msg = e.getMessage() == null ? e.toString() : e.getMessage();

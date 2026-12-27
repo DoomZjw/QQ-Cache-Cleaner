@@ -1,6 +1,5 @@
 'use strict';
-/* 群清 Web UI — modern QQ cache cleaner served by the app's localhost HTTP server.
-   No cache media is copied into the app; previews & videos stream on-demand from QQ's cache. */
+/* 群清 Web UI — SQLite-backed paginated cleaner with persistent lock protection & external video fallback. */
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
@@ -10,7 +9,6 @@ const LS = {
 };
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const KB = 1024, MB = 1024 * 1024, GB = MB * 1024;
-const BIG_THRESHOLD = 5 * MB;
 const OLD_DAYS = 90;
 
 const QUALITY = {
@@ -21,14 +19,6 @@ const QUALITY = {
   video_thumb: { label: '视频封面', short: '封面', color: 'var(--k-vthumb)' },
 };
 const QUALITY_ORDER = ['raw', 'video', 'img', 'thumb', 'video_thumb'];
-const SIZE_TIERS = [
-  { key: 'xl', label: '20 MB 以上', min: 20 * MB, max: Infinity },
-  { key: 'lg', label: '5 – 20 MB', min: 5 * MB, max: 20 * MB },
-  { key: 'md', label: '1 – 5 MB', min: 1 * MB, max: 5 * MB },
-  { key: 'sm', label: '500 KB – 1 MB', min: 500 * KB, max: 1 * MB },
-  { key: 'xs', label: '100 – 500 KB', min: 100 * KB, max: 500 * KB },
-  { key: 'tiny', label: '小于 100 KB', min: 0, max: 100 * KB },
-];
 const SORT_MODES = [
   { key: 'size', label: '按占用' },
   { key: 'count', label: '按数量' },
@@ -45,14 +35,19 @@ const ICON_SEARCH_EMPTY = '<svg viewBox="0 0 24 24" width="32" height="32" fill=
 const ICON_FLAME = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c2.5 3.5 6 6.2 6 11a6 6 0 1 1-12 0c0-2.5 1.2-4.6 2.5-6.2.2 1.8 1.4 2.7 2.5 2.7C11 6.5 11.2 4 12 2z"/></svg>';
 const ICON_SPARK = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/></svg>';
 const ICON_CLOCK = '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>';
+const ICON_LOCK = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+const ICON_UNLOCK = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.6-1.5"/></svg>';
 
 const state = {
-  index: null, files: {}, chats: [], chatById: {},
+  summary: null, chats: [], chatById: {},
   tab: 'all', sort: LS.get('sort', 'size'), query: '',
   batchMode: false, selectedChats: new Set(),
   view: 'home', detailKind: 'chat', chatId: null, chat: null, smartKey: null,
   mode: 'month', qualityFilter: 'all', itemView: LS.get('itemView', 'grid'),
-  selected: new Set(), groupOpen: {}, groupLimit: {}, groupAutoSel: {}, renderedGroups: [],
+  detailData: null, groups: [], groupByKey: {}, itemsById: {},
+  // Map<fid, sizeBytes> so total selected size stays exact even for off-page group selections
+  selected: new Map(),
+  groupAutoSel: {}, groupFullSel: {},
   scanning: false, polling: false, status: null, scanError: '',
   previewIds: [], previewIdx: -1, previewOpen: false, dialogOpen: false,
   dialogPayload: null,
@@ -81,20 +76,13 @@ function fmtShortDate(ts) {
 function fmtDur(sec) {
   sec = Math.round(Number(sec) || 0);
   if (sec <= 0) return '';
-  const m = Math.floor(sec / 60), s = sec % 60;
-  return `${m}:${pad2(s)}`;
+  return `${Math.floor(sec / 60)}:${pad2(sec % 60)}`;
 }
-function monthKey(ts) {
-  if (!ts) return '0000-00';
+function fmtMonth(ts) {
+  if (!ts) return '';
   const d = new Date(ts * 1000);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`;
+  return `${d.getFullYear()}年${d.getMonth() + 1}月`;
 }
-function monthLabel(key) {
-  if (!key || key === '0000-00') return '未知时间';
-  const [y, m] = key.split('-');
-  return `${y}年${Number(m)}月`;
-}
-function fmtMonth(ts) { return ts ? monthLabel(monthKey(ts)) : ''; }
 function typeLabel(type) { return type === 'group' ? '群聊' : type === 'c2c' ? '私聊' : type === 'smart' ? '快捷专清' : '未归属'; }
 function qualityLabel(q) { return (QUALITY[q] || { label: '缓存' }).label; }
 function qualityShort(q) { return (QUALITY[q] || { short: '缓存' }).short; }
@@ -107,13 +95,9 @@ function avatarColor(id) {
 function setAvatar(el, chat, large) {
   if (!el) return;
   el.className = 'avatar' + (large ? ' lg' : '');
-  if (chat.type === 'other') {
-    el.classList.add('other'); el.removeAttribute('style'); el.innerHTML = ICON_INBOX;
-  } else if (chat.type === 'smart') {
-    el.style.background = chat.color || 'var(--accent)'; el.innerHTML = chat.icon || ICON_SPARK;
-  } else {
-    el.style.background = avatarColor(chat.id); el.innerHTML = esc(initials(chat.name || chat.id));
-  }
+  if (chat.type === 'other') { el.classList.add('other'); el.removeAttribute('style'); el.innerHTML = ICON_INBOX; }
+  else if (chat.type === 'smart') { el.style.background = chat.color || 'var(--accent)'; el.innerHTML = chat.icon || ICON_SPARK; }
+  else { el.style.background = avatarColor(chat.id); el.innerHTML = esc(initials(chat.name || chat.id)); }
 }
 function avatarHtml(chat, large) {
   if (chat.type === 'other') return `<span class="avatar${large ? ' lg' : ''} other">${ICON_INBOX}</span>`;
@@ -124,6 +108,8 @@ function displayItemTitle(f) {
   const dur = f.duration ? ` · ${fmtDur(f.duration)}` : '';
   return `${qualityLabel(f.quality)} · ${fmtBytes(f.size)}${dur}`;
 }
+function groupDefLimit() { return state.itemView === 'grid' ? 24 : 20; }
+function groupStepLimit() { return state.itemView === 'grid' ? 36 : 30; }
 
 async function apiGet(path) {
   const r = await fetch(path, { cache: 'no-store' });
@@ -158,20 +144,15 @@ function initTheme() {
   applyTheme(dark);
 }
 
-/* ---------- smart buckets ---------- */
+/* ---------- smart definitions ---------- */
 function smartDefs() {
-  const all = Object.values(state.files);
-  const cutoff = Math.floor(Date.now() / 1000) - OLD_DAYS * 86400;
-  const big = all.filter((f) => (f.size || 0) >= BIG_THRESHOLD);
-  const vid = all.filter((f) => f.kind === 'video' || f.kind === 'video_thumb');
-  const raw = all.filter((f) => f.quality === 'raw');
-  const old = all.filter((f) => f.mtime > 0 && f.mtime < cutoff);
-  const sum = (arr) => arr.reduce((n, f) => n + (f.size || 0), 0);
+  const sm = (state.summary && state.summary.smart) || {};
+  const pick = (k) => sm[k] || { count: 0, bytes: 0 };
   return [
-    { key: 'big', title: '大文件', desc: '≥ 5 MB 视频与原图', icCls: 'big', color: '#ba1a1a', icon: ICON_FLAME, files: big, bytes: sum(big), defaultMode: 'size' },
-    { key: 'video', title: '全部视频', desc: '短视频与封面缓存', icCls: 'vid', color: '#006399', icon: ICON_VIDEO, files: vid, bytes: sum(vid), defaultMode: 'chat' },
-    { key: 'raw', title: '高清原图', desc: '清理后仍保留缩略图', icCls: 'raw', color: '#006b5e', icon: ICON_SPARK, files: raw, bytes: sum(raw), defaultMode: 'chat' },
-    { key: 'old', title: `${OLD_DAYS} 天前缓存`, desc: '较早的陈年媒体缓存', icCls: 'old', color: '#8a5000', icon: ICON_CLOCK, files: old, bytes: sum(old), defaultMode: 'month' },
+    { key: 'big', title: '大文件', desc: '≥ 5 MB 视频与原图', icCls: 'big', color: '#ba1a1a', icon: ICON_FLAME, ...pick('big'), defaultMode: 'size' },
+    { key: 'video', title: '全部视频', desc: '短视频与封面缓存', icCls: 'vid', color: '#006399', icon: ICON_VIDEO, ...pick('video'), defaultMode: 'chat' },
+    { key: 'raw', title: '高清原图', desc: '清理后仍保留缩略图', icCls: 'raw', color: '#006b5e', icon: ICON_SPARK, ...pick('raw'), defaultMode: 'chat' },
+    { key: 'old', title: `${OLD_DAYS} 天前缓存`, desc: '较早的陈年媒体缓存', icCls: 'old', color: '#8a5000', icon: ICON_CLOCK, ...pick('old'), defaultMode: 'size' },
   ];
 }
 function getSmartDef(key) { return smartDefs().find((d) => d.key === key) || null; }
@@ -194,14 +175,14 @@ function updateScanUI() {
   if (fastBtn) fastBtn.disabled = state.scanning;
   if (heroBtn) {
     heroBtn.disabled = state.scanning;
-    heroBtn.textContent = state.scanning ? '正在扫描…' : (state.scanError && !state.index ? '重试扫描' : (state.index ? '重新扫描' : '扫描 QQ 缓存'));
+    heroBtn.textContent = state.scanning ? '正在扫描…' : (state.scanError && !state.summary ? '重试扫描' : (state.summary ? '重新扫描' : '扫描 QQ 缓存'));
   }
   if (state.view === 'home') {
     const st = $('#scan-time');
     if (st) {
       if (state.scanning) st.textContent = '扫描中…';
       else if (state.scanError) st.textContent = '上次扫描失败';
-      else st.textContent = state.index ? `扫描于 ${fmtDate(state.index.scannedAt)}` : '';
+      else st.textContent = state.summary ? `扫描于 ${fmtDate(state.summary.scannedAt)}` : '';
     }
   }
 }
@@ -247,14 +228,14 @@ async function pollScan() {
         hideScanBanner(); updateScanUI();
         if (st.error) { state.scanError = st.error; toast('扫描失败：' + st.error, 4000); }
         else state.scanError = '';
-        const idx = await apiGet('/api/index').catch(() => null);
-        if (idx && !idx.empty) applyIndex(idx, false);
+        const sum = await apiGet('/api/index').catch(() => null);
+        if (sum && !sum.empty) applySummary(sum);
         else if (state.view === 'home') renderHome();
         if (state.afterScanToast) { toast(state.afterScanToast, 2800); state.afterScanToast = ''; }
         updateScanUI();
         return;
       }
-      await sleep(480);
+      await sleep(500);
     }
     state.scanning = false; hideScanBanner(); updateScanUI();
   } finally {
@@ -262,54 +243,32 @@ async function pollScan() {
   }
 }
 
-/* ---------- index / home ---------- */
-function applyIndex(idx, keepDetailUI) {
-  state.index = idx;
-  state.files = idx.files || {};
-  for (const fid of Object.keys(state.files)) {
-    const f = state.files[fid];
-    f.id = fid;
-    if (!f.name && f.rel) { const sl = f.rel.lastIndexOf('/'); f.name = sl >= 0 ? f.rel.substring(sl + 1) : f.rel; }
-    if (!f.kind) f.kind = f.quality === 'video' ? 'video' : (f.quality === 'video_thumb' ? 'video_thumb' : 'image');
-    if (!f.chats) f.chats = [];
-  }
-  state.chats = idx.chats || [];
+/* ---------- summary / home ---------- */
+function applySummary(sum) {
+  state.summary = sum;
+  state.chats = sum.chats || [];
   state.chatById = {};
   for (const c of state.chats) state.chatById[c.id] = c;
-  // Prune any selected IDs that no longer exist
-  for (const id of Array.from(state.selected)) if (!state.files[id]) state.selected.delete(id);
   for (const cid of Array.from(state.selectedChats)) if (!state.chatById[cid]) state.selectedChats.delete(cid);
   state.scanError = '';
   if (state.view === 'detail') {
     if (state.detailKind === 'chat') {
       const c = state.chatById[state.chatId];
-      if (c) {
-        state.chat = c;
-        if (!keepDetailUI) { state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {}; }
-        renderDetail();
-      } else {
-        toast('该聊天的缓存已全部清理');
-        goHome();
-      }
+      if (c) { state.chat = c; loadDetail(); }
+      else { toast('该聊天的缓存已全部清理'); goHome(); }
     } else {
       const sd = getSmartDef(state.smartKey);
-      if (sd && sd.files.length) {
-        if (!keepDetailUI) { state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {}; }
-        renderDetail();
-      } else {
-        toast('该分类下的缓存已全部清理');
-        goHome();
-      }
+      if (sd && sd.count > 0) loadDetail();
+      else { toast('该分类下的缓存已全部清理'); goHome(); }
     }
   } else {
     if (state.batchMode && !state.chats.length) state.batchMode = false;
     renderHome();
   }
-  updateSelectionUI();
 }
 
 function filteredChats() {
-  let list = (state.index && state.index.chats ? state.index.chats : []).slice();
+  let list = state.chats.slice();
   if (state.tab !== 'all') list = list.filter((c) => c.type === state.tab);
   const q = state.query.trim().toLowerCase();
   if (q) list = list.filter((c) => String(c.name || '').toLowerCase().includes(q) || String(c.peerUin || '').includes(q) || String(c.id || '').toLowerCase().includes(q));
@@ -324,20 +283,25 @@ function filteredChats() {
 }
 
 function renderHero() {
-  const idx = state.index;
+  const sum = state.summary;
   const totalEl = $('#total-size'), metaEl = $('#total-meta'), bar = $('#kind-bar'), legend = $('#kind-legend'), chip = $('#account-chip');
-  if (!idx) {
+  if (!sum) {
     totalEl.textContent = state.scanError ? '扫描失败' : (state.scanning ? '扫描中…' : '—');
     metaEl.textContent = state.scanError || (state.scanning ? '正在读取 QQ 数据库与缓存目录，文件不会复制进 App。' : '扫描后在这里查看缓存占用');
     bar.innerHTML = ''; legend.innerHTML = ''; chip.classList.add('hidden');
     return;
   }
-  totalEl.textContent = fmtBytes(idx.totalBytes || 0);
+  totalEl.textContent = fmtBytes(sum.totalBytes || 0);
   const chatsCount = state.chats.filter((c) => c.type !== 'other').length;
   const other = state.chatById['other'];
-  metaEl.textContent = `${Number(idx.totalFiles || 0).toLocaleString('zh-CN')} 个缓存文件 · ${chatsCount} 个聊天` + (other ? ` · 未归属 ${fmtBytes(other.totalBytes)}` : '');
-  const account = idx.account || {};
-  const accs = Array.isArray(idx.accounts) ? idx.accounts : [];
+  const lockedNote = sum.lockedCount ? ` · 已锁 ${sum.lockedCount} 项` : '';
+  metaEl.textContent = `${Number(sum.totalFiles || 0).toLocaleString('zh-CN')} 个缓存文件`
+    + (chatsCount ? ` · ${chatsCount} 个聊天` : '')
+    + (other ? ` · 未归属 ${fmtBytes(other.totalBytes)}` : '')
+    + lockedNote;
+
+  const account = sum.account || {};
+  const accs = Array.isArray(sum.accounts) ? sum.accounts : [];
   if (account.uin) {
     chip.classList.remove('hidden');
     chip.classList.toggle('switchable', accs.length > 1);
@@ -345,21 +309,17 @@ function renderHero() {
   } else {
     chip.classList.add('hidden');
   }
-  const sums = {}; let total = 0;
-  for (const f of Object.values(state.files)) {
-    const q = f.quality || 'other';
-    sums[q] = (sums[q] || 0) + (f.size || 0);
-    total += f.size || 0;
-  }
+
+  const qBytes = sum.qualityBytes || {};
+  const total = Number(sum.totalBytes || 0);
   bar.innerHTML = ''; legend.innerHTML = '';
   if (total > 0) {
     for (const q of ['raw', 'img', 'thumb', 'video', 'video_thumb']) {
-      const b = sums[q] || 0; if (!b) continue;
+      const b = Number(qBytes[q] || 0); if (!b) continue;
       const info = QUALITY[q] || { label: '其它', color: 'var(--accent)' };
       const seg = document.createElement('span');
       seg.style.width = Math.max(0.8, (b / total) * 100) + '%';
       seg.style.background = info.color;
-      seg.title = `${info.label} ${fmtBytes(b)}`;
       bar.appendChild(seg);
       const lg = document.createElement('span');
       lg.className = 'lg';
@@ -371,29 +331,26 @@ function renderHero() {
 
 function renderSmartCards() {
   const sec = $('#smart-section'), grid = $('#smart-grid');
-  if (!state.index || !Object.keys(state.files).length) {
-    sec.classList.add('hidden'); return;
-  }
+  if (!state.summary || !state.summary.totalFiles) { sec.classList.add('hidden'); return; }
   sec.classList.remove('hidden');
-  const defs = smartDefs();
-  grid.innerHTML = defs.map((d) => `<button class="smart-card" data-smart="${d.key}" ${d.files.length ? '' : 'disabled'}>
+  grid.innerHTML = smartDefs().map((d) => `<button class="smart-card" data-smart="${d.key}" ${d.count ? '' : 'disabled'}>
     <div class="smart-card-top">
       <span class="smart-ic ${d.icCls}">${d.icon}</span>
       <span class="smart-size">${fmtBytes(d.bytes)}</span>
     </div>
     <span class="smart-title">${esc(d.title)}</span>
-    <span class="smart-desc">${d.files.length ? `${d.files.length} 项 · ` : '暂无 · '}${esc(d.desc)}</span>
+    <span class="smart-desc">${d.count ? `${d.count} 项 · ` : '暂无 · '}${esc(d.desc)}</span>
   </button>`).join('');
 }
 
 function renderHome() {
   renderHero();
   const lsb = $('#low-space-banner');
-  const showLow = !!(state.index && state.index.lowSpace);
+  const showLow = !!(state.summary && state.summary.lowSpace);
   lsb.classList.toggle('hidden', !showLow);
-  if (showLow) $('#low-space-text').textContent = state.index.lowSpaceReason || '当前手机剩余空间不足以解密聊天库，已切换为免解密直扫模式。';
+  if (showLow) $('#low-space-text').textContent = state.summary.lowSpaceReason || '当前手机剩余空间不足以解密聊天库，已切换为免解密直扫模式。';
   renderSmartCards();
-  const hasIdx = !!state.index;
+  const hasIdx = !!state.summary;
   $('#chat-section-head').classList.toggle('hidden', !hasIdx);
   $('#chat-toolbar').classList.toggle('hidden', !hasIdx);
   const headH2 = $('#chat-section-head h2');
@@ -404,10 +361,9 @@ function renderHome() {
   $('#batch-btn').classList.toggle('active', state.batchMode);
   if (!hasIdx) {
     $('#chat-list').innerHTML = '';
-    renderEmpty(); updateScanUI(); return;
+    renderEmpty(); updateScanUI(); updateSelectionUI(); return;
   }
-  const list = filteredChats();
-  $('#chat-list').innerHTML = list.map(chatRowHtml).join('');
+  $('#chat-list').innerHTML = filteredChats().map(chatRowHtml).join('');
   renderEmpty();
   updateScanUI();
   updateSelectionUI();
@@ -436,8 +392,8 @@ function chatRowHtml(c) {
 function renderEmpty() {
   const el = $('#empty-state');
   let show = false, html = '';
-  if (state.scanning || (!state.index && state.scanError)) show = false;
-  else if (!state.index) {
+  if (state.scanning || (!state.summary && state.scanError)) show = false;
+  else if (!state.summary) {
     show = true;
     html = `<div class="empty-icon">${ICON_INBOX}</div><b>还没有扫描</b><p>扫描只读取 QQ 数据库与缓存目录，不会把图片或视频复制进 App。</p><button class="btn filled" id="empty-scan-btn">扫描 QQ 缓存</button>`;
   } else if (filteredChats().length === 0) {
@@ -450,37 +406,24 @@ function renderEmpty() {
   if (b) b.addEventListener('click', () => startScan());
 }
 
-/* ---------- detail / smart view ---------- */
-function detailAllFiles() {
-  if (state.detailKind === 'smart') {
-    const sd = getSmartDef(state.smartKey);
-    return sd ? sd.files : [];
-  }
-  if (!state.chat) return [];
-  return (state.chat.fileIds || []).map((id) => state.files[id]).filter(Boolean);
-}
-
-function detailVisibleFiles() {
-  const all = detailAllFiles();
-  if (state.qualityFilter === 'all') return all;
-  return all.filter((f) => f.quality === state.qualityFilter);
-}
+/* ---------- detail / SQLite paginated groups ---------- */
+function currentScopeId() { return state.detailKind === 'smart' ? state.smartKey : state.chatId; }
 
 function openChat(id) {
   const chat = state.chatById[id]; if (!chat) return;
   state.batchMode = false; state.selectedChats.clear();
   state.view = 'detail'; state.detailKind = 'chat'; state.chatId = id; state.chat = chat; state.smartKey = null;
   state.mode = 'month'; state.qualityFilter = 'all';
-  state.selected = new Set(); state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
+  state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {}; state.itemsById = {};
   enterDetailView(chat.name || chat.id);
 }
 
 function openSmart(key) {
-  const sd = getSmartDef(key); if (!sd || !sd.files.length) return;
+  const sd = getSmartDef(key); if (!sd || !sd.count) return;
   state.batchMode = false; state.selectedChats.clear();
   state.view = 'detail'; state.detailKind = 'smart'; state.chatId = null; state.chat = null; state.smartKey = key;
-  state.mode = sd.defaultMode || 'chat'; state.qualityFilter = 'all';
-  state.selected = new Set(); state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
+  state.mode = sd.defaultMode || 'size'; state.qualityFilter = 'all';
+  state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {}; state.itemsById = {};
   enterDetailView(sd.title);
 }
 
@@ -492,15 +435,16 @@ function enterDetailView(subtitle) {
   $('#app-mark').classList.add('hidden');
   $('#page-title').textContent = state.detailKind === 'smart' ? '快捷专清' : '缓存明细';
   $('#page-sub').textContent = subtitle;
-  renderDetail();
-  updateSelectionUI();
+  $('#groups').innerHTML = `<div class="empty"><p>正在加载缓存列表…</p></div>`;
   window.scrollTo({ top: 0, behavior: 'auto' });
+  loadDetail();
 }
 
 function goHome() {
   closePreview(); closeDialog();
   state.view = 'home'; state.chatId = null; state.chat = null; state.smartKey = null;
-  state.selected.clear(); state.groupAutoSel = {}; state.renderedGroups = [];
+  state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {};
+  state.groups = []; state.groupByKey = {}; state.itemsById = {};
   document.body.dataset.view = 'home';
   $('#detail-view').classList.add('hidden');
   $('#home-view').classList.remove('hidden');
@@ -512,10 +456,30 @@ function goHome() {
   window.scrollTo({ top: 0, behavior: 'auto' });
 }
 
-function renderDetail() {
-  const files = detailAllFiles();
-  if (!files.length) { goHome(); return; }
-  const totalBytes = files.reduce((n, f) => n + (f.size || 0), 0);
+async function loadDetail() {
+  const scope = state.detailKind;
+  const id = currentScopeId();
+  const url = `/api/detail?scope=${encodeURIComponent(scope)}&id=${encodeURIComponent(id)}&mode=${encodeURIComponent(state.mode)}&q=${encodeURIComponent(state.qualityFilter)}&limit=${groupDefLimit()}`;
+  try {
+    const data = await apiGet(url);
+    if (!data || !data.ok) throw new Error((data && data.error) || '加载失败');
+    state.detailData = data;
+    state.groups = (data.groups || []).map((g) => {
+      const items = g.items || [];
+      for (const it of items) state.itemsById[it.id] = it;
+      return { ...g, items, loaded: items.length, open: !!g.open };
+    });
+    state.groupByKey = {};
+    for (const g of state.groups) state.groupByKey[g.key] = g;
+    renderDetailHeader();
+    renderGroupsDom();
+  } catch (e) {
+    toast('加载失败：' + (e.message || e), 3200);
+  }
+}
+
+function renderDetailHeader() {
+  const d = state.detailData; if (!d) return;
   if (state.detailKind === 'smart') {
     const sd = getSmartDef(state.smartKey);
     setAvatar($('#detail-avatar'), { type: 'smart', color: sd.color, icon: sd.icon }, true);
@@ -523,263 +487,183 @@ function renderDetail() {
     $('#detail-meta').textContent = `${sd.desc} · 跨全部会话`;
     const badge = $('#detail-type-badge');
     badge.className = 'type-badge smart'; badge.textContent = '快捷专清';
-    const chatSet = new Set();
-    for (const f of files) {
-      if (f.chats && f.chats.length) f.chats.forEach((c) => chatSet.add(c));
-      else chatSet.add('other');
-    }
-    $('#detail-stats').innerHTML = `<div class="stat"><b>${files.length}</b><span>匹配文件</span></div>
-      <div class="stat"><b>${fmtBytes(totalBytes)}</b><span>可释放空间</span></div>
-      <div class="stat"><b>${chatSet.size}</b><span>涉及分类</span></div>`;
-    $('#detail-tip').textContent = sd.key === 'raw' ? '仅含原图，缩略图不受影响' : '';
+    $('#detail-stats').innerHTML = `<div class="stat"><b>${d.totalFiles}</b><span>匹配文件</span></div>
+      <div class="stat"><b>${fmtBytes(d.totalBytes)}</b><span>可释放空间</span></div>
+      <div class="stat"><b>${d.involvedChats || 0}</b><span>涉及分类</span></div>`;
+    $('#detail-tip').textContent = d.lockedFiles ? `已锁 ${d.lockedFiles} 项（全选自动跳过）` : (sd.key === 'raw' ? '仅含原图，缩略图不受影响' : '');
     $('#group-mode').innerHTML = `<button data-mode="chat" role="tab">按聊天</button><button data-mode="month" role="tab">按月份</button><button data-mode="size" role="tab">按大小</button><button data-mode="quality" role="tab">按类型</button>`;
   } else {
     const c = state.chat;
     setAvatar($('#detail-avatar'), c, true);
     $('#detail-name').textContent = c.name || c.id;
     let meta;
-    if (c.type === 'group') meta = `群聊${c.memberCount ? ' · ' + c.memberCount + ' 人' : ''} · 缓存 ${files.length} 项`;
-    else if (c.type === 'c2c') meta = `私聊${c.peerUin ? ' · QQ ' + c.peerUin : ''} · 缓存 ${files.length} 项`;
-    else meta = '未被当前账号本地消息引用，可能是已删消息或其它账号/来源的缓存';
+    if (c.type === 'group') meta = `群聊${c.memberCount ? ' · ' + c.memberCount + ' 人' : ''} · 缓存 ${d.totalFiles} 项`;
+    else if (c.type === 'c2c') meta = `私聊${c.peerUin ? ' · QQ ' + c.peerUin : ''} · 缓存 ${d.totalFiles} 项`;
+    else meta = '未被当前账号本地消息引用或处于免解密直扫模式';
     $('#detail-meta').textContent = meta;
     const badge = $('#detail-type-badge');
     badge.className = 'type-badge ' + c.type; badge.textContent = typeLabel(c.type);
-    const shared = files.filter((f) => f.chats && f.chats.length > 1).length;
-    $('#detail-stats').innerHTML = `<div class="stat"><b>${files.length}</b><span>缓存文件</span></div>
-      <div class="stat"><b>${fmtBytes(totalBytes)}</b><span>占用空间</span></div>
-      <div class="stat"><b>${shared || '—'}</b><span>共享文件</span></div>`;
-    $('#detail-tip').textContent = shared ? `${shared} 项被多个聊天共享` : '';
+    $('#detail-stats').innerHTML = `<div class="stat"><b>${d.totalFiles}</b><span>缓存文件</span></div>
+      <div class="stat"><b>${fmtBytes(d.totalBytes)}</b><span>占用空间</span></div>
+      <div class="stat"><b>${d.lockedFiles || d.sharedFiles || '—'}</b><span>${d.lockedFiles ? '已锁定保护' : '共享文件'}</span></div>`;
+    const tips = [];
+    if (d.sharedFiles) tips.push(`${d.sharedFiles} 项共享`);
+    if (d.lockedFiles) tips.push(`${d.lockedFiles} 项已锁`);
+    $('#detail-tip').textContent = tips.join(' · ');
     $('#group-mode').innerHTML = `<button data-mode="month" role="tab">按月份</button><button data-mode="size" role="tab">按大小</button><button data-mode="quality" role="tab">按类型</button>`;
   }
   $$('#group-mode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mode));
 
-  // Quality filter chips
-  const qCounts = {};
-  for (const f of files) qCounts[f.quality] = (qCounts[f.quality] || 0) + 1;
-  const activeQualities = QUALITY_ORDER.filter((q) => qCounts[q] > 0);
-  if (state.qualityFilter !== 'all' && !qCounts[state.qualityFilter]) state.qualityFilter = 'all';
+  const qCounts = d.qualityCounts || {};
+  const activeQ = QUALITY_ORDER.filter((q) => (qCounts[q] || 0) > 0);
   const qc = $('#quality-chips');
-  if (activeQualities.length > 1) {
+  if (activeQ.length > 1) {
     qc.classList.remove('hidden');
-    qc.innerHTML = `<button class="chip ${state.qualityFilter === 'all' ? 'active' : ''}" data-q="all">全部 ${files.length}</button>`
-      + activeQualities.map((q) => `<button class="chip ${state.qualityFilter === q ? 'active' : ''}" data-q="${q}">${esc(qualityLabel(q))} ${qCounts[q]}</button>`).join('');
+    qc.innerHTML = `<button class="chip ${state.qualityFilter === 'all' ? 'active' : ''}" data-q="all">全部 ${d.totalFiles}</button>`
+      + activeQ.map((q) => `<button class="chip ${state.qualityFilter === q ? 'active' : ''}" data-q="${q}">${esc(qualityLabel(q))} ${qCounts[q]}</button>`).join('');
   } else {
     qc.classList.add('hidden');
   }
   $$('#view-switch button').forEach((b) => b.classList.toggle('active', b.dataset.v === state.itemView));
-  renderGroups();
-}
-
-function currentGroups() {
-  const items = detailVisibleFiles();
-  if (state.mode === 'chat') {
-    const map = new Map();
-    for (const f of items) {
-      const cid = (f.chats && f.chats.length) ? f.chats[0] : 'other';
-      if (!map.has(cid)) map.set(cid, []);
-      map.get(cid).push(f);
-    }
-    const groups = Array.from(map.entries()).map(([key, files]) => {
-      const c = state.chatById[key];
-      const bytes = files.reduce((n, f) => n + (f.size || 0), 0);
-      return { key, label: c ? c.name : (key === 'other' ? '未归属缓存' : key), bytes, files: files.slice().sort((a, b) => (b.size - a.size) || (b.mtime - a.mtime)) };
-    });
-    groups.sort((a, b) => b.bytes - a.bytes);
-    return groups;
-  }
-  if (state.mode === 'month') {
-    const map = new Map();
-    for (const f of items) {
-      const k = monthKey(f.mtime);
-      if (!map.has(k)) map.set(k, []);
-      map.get(k).push(f);
-    }
-    const groups = Array.from(map.entries()).map(([key, files]) => ({
-      key, label: monthLabel(key), files: files.slice().sort((a, b) => (b.mtime - a.mtime) || (b.size - a.size)),
-    }));
-    groups.sort((a, b) => b.key.localeCompare(a.key));
-    return groups;
-  }
-  if (state.mode === 'quality') {
-    const groups = [];
-    for (const q of QUALITY_ORDER) {
-      const files = items.filter((f) => f.quality === q).sort((a, b) => (b.size - a.size) || (b.mtime - a.mtime));
-      if (files.length) groups.push({ key: q, label: qualityLabel(q), files });
-    }
-    return groups;
-  }
-  const groups = [];
-  for (const t of SIZE_TIERS) {
-    const files = items.filter((f) => f.size >= t.min && f.size < t.max).sort((a, b) => b.size - a.size);
-    if (files.length) groups.push({ key: t.key, label: t.label, files });
-  }
-  return groups;
-}
-
-function groupDefLimit() { return state.itemView === 'grid' ? 24 : 20; }
-function groupStepLimit() { return state.itemView === 'grid' ? 36 : 30; }
-
-function groupHtml(g) {
-  const selCount = g.files.reduce((n, f) => n + (state.selected.has(f.id) ? 1 : 0), 0);
-  const all = selCount === g.files.length, some = selCount > 0 && !all;
-  const open = state.groupOpen[g.key] !== false;
-  const isGrid = state.itemView === 'grid';
-  const defLimit = groupDefLimit();
-  const limit = state.groupLimit[g.key] || defLimit;
-  const shown = open ? g.files.slice(0, limit) : [];
-  const total = g.files.reduce((n, f) => n + (f.size || 0), 0);
-  const autoOn = !!state.groupAutoSel[g.key];
-  const showVisBtn = g.files.length > defLimit || autoOn;
-  const bodyInner = isGrid ? `<div class="grid-wrap">${shown.map(tileHtml).join('')}</div>` : `<div class="list-wrap">${shown.map(itemHtml).join('')}</div>`;
-  return `<section class="group ${open ? 'open' : ''}" data-group="${esc(g.key)}">
-    <div class="group-head">
-      <button class="check ${all ? 'on' : (some ? 'partial' : '')}" data-group-check="${esc(g.key)}" aria-label="整组全选 ${esc(g.label)}" aria-checked="${all ? 'true' : (some ? 'mixed' : 'false')}"></button>
-      ${showVisBtn ? `<button class="vis-sel-btn ${autoOn ? 'on' : ''}" data-vis-check="${esc(g.key)}" type="button" title="只全选当前已显示项；点显示更多时自动全选新展开项">${autoOn ? '已显全选 ✓' : '仅选已显'}</button>` : ''}
-      <button class="group-toggle" data-group-toggle="${esc(g.key)}">
-        <span class="group-title"><b>${esc(g.label)}</b><small>${g.files.length} 项 · ${fmtBytes(total)}${selCount ? ` · 已选 ${selCount}` : ''}</small></span>
-        <span class="group-chevron">${ICON_CHEVRON}</span>
-      </button>
-    </div>
-    <div class="group-body ${open ? '' : 'hidden'}">
-      ${bodyInner}
-      ${open && g.files.length > limit ? `<button class="group-more" data-more="${esc(g.key)}">显示更多（剩余 ${g.files.length - limit} 项）</button>` : ''}
-    </div>
-  </section>`;
-}
-
-function toggleGroupOpenInPlace(key) {
-  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
-  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`);
-  if (!sec) { renderGroups(); return; }
-  const nextOpen = state.groupOpen[key] === false;
-  state.groupOpen[key] = nextOpen;
-  sec.classList.toggle('open', nextOpen);
-  const body = sec.querySelector('.group-body');
-  if (!body) return;
-  body.classList.toggle('hidden', !nextOpen);
-  if (nextOpen) {
-    const isGrid = state.itemView === 'grid';
-    const wrap = body.querySelector(isGrid ? '.grid-wrap' : '.list-wrap');
-    if (wrap && !wrap.children.length) {
-      const limit = state.groupLimit[key] || groupDefLimit();
-      const shown = g.files.slice(0, limit);
-      wrap.innerHTML = shown.map(isGrid ? tileHtml : itemHtml).join('');
-      const oldMore = body.querySelector('[data-more]');
-      if (oldMore) oldMore.remove();
-      if (g.files.length > limit) {
-        body.insertAdjacentHTML('beforeend', `<button class="group-more" data-more="${esc(g.key)}">显示更多（剩余 ${g.files.length - limit} 项）</button>`);
-      }
-    }
-  }
-}
-
-function appendGroupMoreInPlace(key) {
-  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
-  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`);
-  if (!sec) { renderGroups(); return; }
-  const prevLimit = state.groupLimit[key] || groupDefLimit();
-  const nextLimit = Math.min(g.files.length, prevLimit + groupStepLimit());
-  state.groupLimit[key] = nextLimit;
-  const newlyShown = g.files.slice(prevLimit, nextLimit);
-  if (state.groupAutoSel[key]) {
-    for (const f of newlyShown) state.selected.add(f.id);
-  }
-  const isGrid = state.itemView === 'grid';
-  const wrap = sec.querySelector(isGrid ? '.grid-wrap' : '.list-wrap');
-  if (wrap && newlyShown.length) {
-    wrap.insertAdjacentHTML('beforeend', newlyShown.map(isGrid ? tileHtml : itemHtml).join(''));
-  }
-  const moreBtn = sec.querySelector('[data-more]');
-  if (moreBtn) {
-    const rem = g.files.length - nextLimit;
-    if (rem > 0) moreBtn.textContent = `显示更多（剩余 ${rem} 项）`;
-    else moreBtn.remove();
-  }
-  updateSelectionUI();
-}
-
-function toggleGroupVisible(key) {
-  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
-  const nextOn = !state.groupAutoSel[key];
-  state.groupAutoSel[key] = nextOn;
-  if (nextOn && state.groupOpen[key] === false) toggleGroupOpenInPlace(key);
-  const limit = state.groupLimit[key] || groupDefLimit();
-  const visible = g.files.slice(0, limit);
-  for (const f of visible) {
-    if (nextOn) state.selected.add(f.id);
-    else state.selected.delete(f.id);
-  }
-  updateSelectionUI();
 }
 
 function previewUrlFor(f, full) {
   const pid = full ? (f.fullPreview || f.preview || '') : (f.preview || '');
   if (!pid) return '';
-  const target = state.files[pid];
-  if (!target || target.kind === 'video') return '';
-  return `/api/preview?id=${encodeURIComponent(f.id)}${full ? '&full=1' : ''}&v=${target.mtime || f.mtime || 0}`;
+  if (f.kind === 'video' && pid === f.id) return '';
+  return `/api/preview?id=${encodeURIComponent(f.id)}${full ? '&full=1' : ''}&v=${f.mtime || 0}`;
 }
 
 function tileHtml(f) {
-  const sel = state.selected.has(f.id);
+  const sel = !f.locked && state.selected.has(f.id);
   const isVideo = f.kind === 'video';
   const url = previewUrlFor(f, false);
   const img = url ? `<img loading="lazy" decoding="async" src="${url}" onerror="this.closest('.tile-media').classList.add('failed')" alt="">` : '';
   const ph = isVideo ? ICON_VIDEO : ICON_IMAGE;
-  return `<div class="tile ${sel ? 'selected' : ''}" data-tile="${esc(f.id)}">
+  return `<div class="tile ${sel ? 'selected' : ''} ${f.locked ? 'locked' : ''}" data-tile="${esc(f.id)}">
     <button class="tile-media" data-thumb="${esc(f.id)}" aria-label="预览"><span class="ph">${ph}</span>${img}</button>
     <span class="tile-q ${esc(f.quality)}">${esc(qualityShort(f.quality))}${isVideo && f.duration ? ' ' + fmtDur(f.duration) : ''}</span>
     <span class="tile-size">${fmtBytes(f.size)}</span>
-    ${f.chats && f.chats.length > 1 ? '<span class="tile-shared">共享</span>' : ''}
+    ${(f.chatCount || 0) > 1 ? '<span class="tile-shared">共享</span>' : ''}
     <button class="tile-check-hit" data-item-toggle="${esc(f.id)}" aria-label="选择"><span class="tile-check"></span></button>
+    <button class="tile-lock-hit" data-lock-toggle="${esc(f.id)}" aria-label="${f.locked ? '解锁' : '锁定保护'}"><span class="tile-lock">${f.locked ? ICON_LOCK : ICON_UNLOCK}</span></button>
   </div>`;
 }
 
 function itemHtml(f) {
-  const sel = state.selected.has(f.id);
+  const sel = !f.locked && state.selected.has(f.id);
   const isVideo = f.kind === 'video';
   const url = previewUrlFor(f, false);
   const img = url ? `<img loading="lazy" decoding="async" src="${url}" onerror="this.closest('.thumb').classList.add('failed')" alt="">` : '';
   const ph = isVideo ? ICON_VIDEO : ICON_IMAGE;
-  return `<div class="item ${sel ? 'selected' : ''}" data-item="${esc(f.id)}">
+  return `<div class="item ${sel ? 'selected' : ''} ${f.locked ? 'locked' : ''}" data-item="${esc(f.id)}">
     <button class="thumb" data-thumb="${esc(f.id)}" aria-label="预览"><span class="ph">${ph}</span>${img}${isVideo ? `<span class="thumb-play">${ICON_PLAY_SM}</span>` : ''}</button>
     <div class="item-main">
       <div class="item-name">${esc(displayItemTitle(f))}</div>
       <div class="item-meta"><span class="q ${esc(f.quality)}">${esc(qualityLabel(f.quality))}</span>
         <span>${fmtBytes(f.size)}</span><span>${esc(fmtShortDate(f.mtime))}</span>
-        ${f.chats && f.chats.length > 1 ? '<span class="shared">共享</span>' : ''}
+        ${(f.chatCount || 0) > 1 ? '<span class="shared">共享</span>' : ''}
       </div>
     </div>
+    <button class="item-lock" data-lock-toggle="${esc(f.id)}" aria-label="${f.locked ? '解锁' : '锁定保护'}">${f.locked ? ICON_LOCK : ICON_UNLOCK}</button>
     <span class="check ${sel ? 'on' : ''}"></span>
   </div>`;
 }
 
-function renderGroups() {
-  const groups = currentGroups();
-  state.renderedGroups = groups;
+function groupHtml(g) {
+  const isGrid = state.itemView === 'grid';
+  const defLimit = groupDefLimit();
+  const autoOn = !!state.groupAutoSel[g.key];
+  const fullOn = !!state.groupFullSel[g.key];
+  const showVisBtn = g.count > defLimit || autoOn;
+  const rem = Math.max(0, g.count - g.loaded);
+  const bodyInner = isGrid ? `<div class="grid-wrap">${g.items.map(tileHtml).join('')}</div>` : `<div class="list-wrap">${g.items.map(itemHtml).join('')}</div>`;
+  return `<section class="group ${g.open ? 'open' : ''}" data-group="${esc(g.key)}">
+    <div class="group-head">
+      <button class="check ${fullOn ? 'on' : ''}" data-group-check="${esc(g.key)}" aria-label="整组全选 ${esc(g.label)}"></button>
+      ${showVisBtn ? `<button class="vis-sel-btn ${autoOn ? 'on' : ''}" data-vis-check="${esc(g.key)}" type="button">${autoOn ? '已显全选 ✓' : '仅选已显'}</button>` : ''}
+      <button class="group-toggle" data-group-toggle="${esc(g.key)}">
+        <span class="group-title"><b>${esc(g.label)}</b><small>${g.count} 项 · ${fmtBytes(g.bytes)}</small></span>
+        <span class="group-chevron">${ICON_CHEVRON}</span>
+      </button>
+    </div>
+    <div class="group-body ${g.open ? '' : 'hidden'}">
+      ${bodyInner}
+      ${rem > 0 ? `<button class="group-more" data-more="${esc(g.key)}">显示更多（剩余 ${rem} 项）</button>` : ''}
+    </div>
+  </section>`;
+}
+
+function renderGroupsDom() {
   const box = $('#groups');
-  if (!groups.length) {
+  if (!state.groups.length) {
     box.innerHTML = `<div class="empty"><b>当前筛选下没有缓存</b><p>可切换上方的类型筛选或返回查看其它分类。</p></div>`;
   } else {
-    box.innerHTML = groups.map(groupHtml).join('');
+    box.innerHTML = state.groups.map(groupHtml).join('');
   }
   updateSelectionUI();
 }
 
+async function toggleGroupOpenInPlace(key) {
+  const g = state.groupByKey[key]; if (!g) return;
+  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`);
+  if (!sec) return;
+  g.open = !g.open;
+  sec.classList.toggle('open', g.open);
+  const body = sec.querySelector('.group-body');
+  if (!body) return;
+  body.classList.toggle('hidden', !g.open);
+  if (g.open && g.loaded === 0 && g.count > 0) {
+    await fetchMoreGroupItems(key, groupDefLimit(), false);
+  }
+}
+
+async function fetchMoreGroupItems(key, step, autoSelectNew) {
+  const g = state.groupByKey[key]; if (!g) return;
+  const sec = $(`#groups .group[data-group="${CSS.escape(key)}"]`); if (!sec) return;
+  const moreBtn = sec.querySelector('[data-more]');
+  if (moreBtn) { moreBtn.disabled = true; moreBtn.textContent = '加载中…'; }
+  try {
+    const url = `/api/group-items?scope=${encodeURIComponent(state.detailKind)}&id=${encodeURIComponent(currentScopeId())}&mode=${encodeURIComponent(state.mode)}&q=${encodeURIComponent(state.qualityFilter)}&group=${encodeURIComponent(key)}&offset=${g.loaded}&limit=${step}`;
+    const r = await apiGet(url);
+    if (!r || !r.ok) throw new Error((r && r.error) || '加载失败');
+    const items = r.items || [];
+    for (const it of items) {
+      state.itemsById[it.id] = it;
+      g.items.push(it);
+      if (autoSelectNew && !it.locked) state.selected.set(it.id, it.size || 0);
+    }
+    g.loaded = g.items.length;
+    const isGrid = state.itemView === 'grid';
+    const wrap = sec.querySelector(isGrid ? '.grid-wrap' : '.list-wrap');
+    if (wrap && items.length) {
+      wrap.insertAdjacentHTML('beforeend', items.map(isGrid ? tileHtml : itemHtml).join(''));
+    }
+    const rem = Math.max(0, g.count - g.loaded);
+    if (moreBtn) {
+      if (rem > 0) { moreBtn.disabled = false; moreBtn.textContent = `显示更多（剩余 ${rem} 项）`; }
+      else moreBtn.remove();
+    }
+    updateSelectionUI();
+  } catch (e) {
+    if (moreBtn) { moreBtn.disabled = false; moreBtn.textContent = `显示更多（剩余 ${Math.max(0, g.count - g.loaded)} 项）`; }
+    toast('加载更多失败：' + (e.message || e));
+  }
+}
+
+/* ---------- selection & lock ---------- */
 function selectionStats() {
   if (state.view === 'home' && state.batchMode) {
-    const ids = new Set();
+    let count = 0, bytes = 0;
     for (const cid of state.selectedChats) {
       const c = state.chatById[cid];
-      if (c && c.fileIds) c.fileIds.forEach((fid) => { if (state.files[fid]) ids.add(fid); });
+      if (c) { count += c.fileCount || 0; bytes += c.totalBytes || 0; }
     }
-    let bytes = 0;
-    for (const fid of ids) bytes += state.files[fid].size || 0;
-    return { chatCount: state.selectedChats.size, count: ids.size, bytes, ids: Array.from(ids) };
+    return { chatCount: state.selectedChats.size, count, bytes };
   }
   let bytes = 0;
-  for (const id of state.selected) { const f = state.files[id]; if (f) bytes += f.size || 0; }
-  return { chatCount: 0, count: state.selected.size, bytes, ids: Array.from(state.selected) };
+  for (const sz of state.selected.values()) bytes += sz || 0;
+  return { chatCount: 0, count: state.selected.size, bytes };
 }
 
 function updateSelectionUI() {
@@ -789,7 +673,7 @@ function updateSelectionUI() {
   if (bar) bar.classList.toggle('hidden', !show);
   document.body.classList.toggle('has-selection', show);
   if (state.view === 'home' && state.batchMode) {
-    $('#sel-count').textContent = `已选 ${st.chatCount} 个聊天 · ${st.count} 项`;
+    $('#sel-count').textContent = `已选 ${st.chatCount} 个聊天 · 约 ${st.count} 项`;
     $('#sel-size').textContent = fmtBytes(st.bytes);
     $('#sel-cancel-btn').classList.remove('hidden');
   } else {
@@ -800,22 +684,36 @@ function updateSelectionUI() {
   $('#sel-delete-btn').disabled = st.count === 0;
 
   if (state.view !== 'detail') return;
-  const groups = state.renderedGroups || [];
   $$('#groups .item').forEach((el) => {
-    const on = state.selected.has(el.dataset.item);
+    const id = el.dataset.item;
+    const f = state.itemsById[id];
+    const lk = !!(f && f.locked);
+    const on = !lk && state.selected.has(id);
     el.classList.toggle('selected', on);
-    const c = el.querySelector('.check');
-    if (c) { c.classList.toggle('on', on); c.classList.remove('partial'); }
+    el.classList.toggle('locked', lk);
+    const c = el.querySelector('.check'); if (c) c.classList.toggle('on', on);
+    const lb = el.querySelector('[data-lock-toggle]'); if (lb) lb.innerHTML = lk ? ICON_LOCK : ICON_UNLOCK;
   });
   $$('#groups .tile').forEach((el) => {
-    el.classList.toggle('selected', state.selected.has(el.dataset.tile));
+    const id = el.dataset.tile;
+    const f = state.itemsById[id];
+    const lk = !!(f && f.locked);
+    const on = !lk && state.selected.has(id);
+    el.classList.toggle('selected', on);
+    el.classList.toggle('locked', lk);
+    const lb = el.querySelector('.tile-lock'); if (lb) lb.innerHTML = lk ? ICON_LOCK : ICON_UNLOCK;
   });
   $$('#groups .group').forEach((el) => {
-    const g = groups.find((x) => x.key === el.dataset.group); if (!g) return;
-    const selCount = g.files.reduce((n, f) => n + (state.selected.has(f.id) ? 1 : 0), 0);
-    const all = selCount === g.files.length, some = selCount > 0 && !all;
+    const g = state.groupByKey[el.dataset.group]; if (!g) return;
+    const loadedUnlocked = g.items.filter((f) => !f.locked);
+    const loadedSel = loadedUnlocked.reduce((n, f) => n + (state.selected.has(f.id) ? 1 : 0), 0);
+    if (state.groupFullSel[g.key] && loadedUnlocked.length > 0 && loadedSel < loadedUnlocked.length) {
+      state.groupFullSel[g.key] = false;
+    }
+    const fullOn = !!state.groupFullSel[g.key];
+    const some = !fullOn && loadedSel > 0;
     const c = el.querySelector('[data-group-check]');
-    if (c) { c.classList.toggle('on', all); c.classList.toggle('partial', some); c.setAttribute('aria-checked', all ? 'true' : (some ? 'mixed' : 'false')); }
+    if (c) { c.classList.toggle('on', fullOn); c.classList.toggle('partial', some); }
     const vb = el.querySelector('[data-vis-check]');
     if (vb) {
       const on = !!state.groupAutoSel[g.key];
@@ -824,44 +722,128 @@ function updateSelectionUI() {
     }
     const sm = el.querySelector('.group-title small');
     if (sm) {
-      const total = g.files.reduce((n, f) => n + (f.size || 0), 0);
-      sm.textContent = `${g.files.length} 项 · ${fmtBytes(total)}${selCount ? ` · 已选 ${selCount}` : ''}`;
+      const selHint = fullOn ? ' · 整组已选' : (loadedSel ? ` · 已显选 ${loadedSel}` : '');
+      sm.textContent = `${g.count} 项 · ${fmtBytes(g.bytes)}${selHint}`;
     }
   });
-  const visIds = groups.flatMap((g) => g.files.map((f) => f.id));
-  const allSel = visIds.length > 0 && visIds.every((id) => state.selected.has(id));
-  $('#select-all-btn').textContent = allSel ? '取消全选' : '全选当前';
   $('#clear-sel-btn').classList.toggle('hidden', state.selected.size === 0);
-  if (state.previewOpen) updatePreviewSelectBtn();
+  if (state.previewOpen) updatePreviewButtons();
 }
 
 function toggleItem(id) {
-  if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
-  updateSelectionUI();
-}
-function toggleGroup(key) {
-  const g = state.renderedGroups.find((x) => x.key === key); if (!g) return;
-  state.groupAutoSel[key] = false;
-  const all = g.files.every((f) => state.selected.has(f.id));
-  for (const f of g.files) { if (all) state.selected.delete(f.id); else state.selected.add(f.id); }
-  updateSelectionUI();
-}
-function toggleAll() {
-  state.groupAutoSel = {};
-  const visIds = state.renderedGroups.flatMap((g) => g.files.map((f) => f.id));
-  const all = visIds.length > 0 && visIds.every((id) => state.selected.has(id));
-  for (const id of visIds) { if (all) state.selected.delete(id); else state.selected.add(id); }
+  const f = state.itemsById[id];
+  if (f && f.locked) { toast('该缓存已锁定保护，请先点锁标解锁'); return; }
+  if (state.selected.has(id)) state.selected.delete(id);
+  else state.selected.set(id, f ? (f.size || 0) : 0);
   updateSelectionUI();
 }
 
-/* ---------- preview lightbox (swipe + pinch/double-tap zoom + video) ---------- */
+async function toggleLock(id) {
+  const f = state.itemsById[id]; if (!f) return;
+  const next = !f.locked;
+  try {
+    const r = await apiPost('/api/lock', { id, locked: next });
+    if (!r || !r.ok) throw new Error((r && r.error) || '操作失败');
+    f.locked = next;
+    if (next) state.selected.delete(id);
+    if (state.summary) state.summary.lockedCount = r.lockedCount;
+    updateSelectionUI();
+    toast(next ? '已锁定，全选时将自动跳过' : '已解锁', 1600);
+  } catch (e) {
+    toast('锁定失败：' + (e.message || e));
+  }
+}
+
+async function toggleGroupFull(key) {
+  const g = state.groupByKey[key]; if (!g) return;
+  state.groupAutoSel[key] = false;
+  const turningOn = !state.groupFullSel[key];
+  try {
+    const url = `/api/select-ids?scope=${encodeURIComponent(state.detailKind)}&id=${encodeURIComponent(currentScopeId())}&mode=${encodeURIComponent(state.mode)}&q=${encodeURIComponent(state.qualityFilter)}&group=${encodeURIComponent(key)}`;
+    const r = await apiGet(url);
+    if (!r || !r.ok) throw new Error((r && r.error) || '查询失败');
+    const ids = r.ids || [];
+    const avg = ids.length ? Math.round((r.bytes || 0) / ids.length) : 0;
+    if (turningOn) {
+      let exactSum = 0, exactCnt = 0;
+      for (const fid of ids) {
+        const it = state.itemsById[fid];
+        if (it) { state.selected.set(fid, it.size || 0); exactSum += it.size || 0; exactCnt++; }
+      }
+      const remCnt = ids.length - exactCnt;
+      const remBytes = Math.max(0, (r.bytes || 0) - exactSum);
+      const remAvg = remCnt > 0 ? Math.floor(remBytes / remCnt) : 0;
+      let remLeft = remBytes;
+      for (const fid of ids) {
+        if (!state.itemsById[fid]) {
+          const share = remCnt === 1 ? remLeft : remAvg;
+          state.selected.set(fid, share);
+          remLeft -= share;
+        }
+      }
+      state.groupFullSel[key] = ids.length > 0;
+      if (ids.length === 0) toast('该分组内的缓存均已锁定');
+    } else {
+      for (const fid of ids) state.selected.delete(fid);
+      state.groupFullSel[key] = false;
+    }
+    updateSelectionUI();
+  } catch (e) {
+    toast('全选失败：' + (e.message || e));
+  }
+}
+
+async function toggleGroupVisible(key) {
+  const g = state.groupByKey[key]; if (!g) return;
+  const nextOn = !state.groupAutoSel[key];
+  state.groupAutoSel[key] = nextOn;
+  state.groupFullSel[key] = false;
+  if (nextOn && !g.open) await toggleGroupOpenInPlace(key);
+  let lockedSkipped = 0;
+  for (const f of g.items) {
+    if (f.locked) { lockedSkipped++; state.selected.delete(f.id); continue; }
+    if (nextOn) state.selected.set(f.id, f.size || 0);
+    else state.selected.delete(f.id);
+  }
+  updateSelectionUI();
+  if (nextOn && lockedSkipped > 0) toast(`已选当前展开项，自动跳过 ${lockedSkipped} 个已锁定缓存`, 2000);
+}
+
+async function toggleAllCurrent() {
+  const turningOn = state.selected.size === 0;
+  state.groupAutoSel = {};
+  if (!turningOn) {
+    state.selected.clear(); state.groupFullSel = {}; updateSelectionUI(); return;
+  }
+  try {
+    const url = `/api/select-ids?scope=${encodeURIComponent(state.detailKind)}&id=${encodeURIComponent(currentScopeId())}&mode=${encodeURIComponent(state.mode)}&q=${encodeURIComponent(state.qualityFilter)}`;
+    const r = await apiGet(url);
+    if (!r || !r.ok) throw new Error((r && r.error) || '查询失败');
+    const ids = r.ids || [];
+    let exactSum = 0, exactCnt = 0;
+    for (const fid of ids) {
+      const it = state.itemsById[fid];
+      if (it) { state.selected.set(fid, it.size || 0); exactSum += it.size || 0; exactCnt++; }
+    }
+    const remCnt = ids.length - exactCnt;
+    const remBytes = Math.max(0, (r.bytes || 0) - exactSum);
+    const remAvg = remCnt > 0 ? Math.floor(remBytes / remCnt) : 0;
+    for (const fid of ids) if (!state.itemsById[fid]) state.selected.set(fid, remAvg);
+    for (const g of state.groups) state.groupFullSel[g.key] = true;
+    updateSelectionUI();
+    if (!ids.length) toast('当前筛选下没有可勾选的未锁定缓存');
+  } catch (e) {
+    toast('全选失败：' + (e.message || e));
+  }
+}
+
+/* ---------- preview lightbox (swipe + zoom + lock + video + external player) ---------- */
 const lb = {
   scale: 1, tx: 0, ty: 0, mode: null, startX: 0, startY: 0, lastX: 0, lastY: 0,
   startT: 0, lastT: 0, vel: 0, moved: false, pinch0: 1, s0: 1, tx0: 0, ty0: 0,
   mid0: { x: 0, y: 0 }, lastTap: 0, lastTapX: 0, lastTapY: 0,
   animating: false, dragOffset: 0, axis: null, stageLeft: 0, stageTop: 0,
 };
-
 function lbStage() { return $('#preview-stage'); }
 function lbSize() { const st = lbStage(); return { w: st.clientWidth || 1, h: st.clientHeight || 1 }; }
 function lbBase() {
@@ -871,8 +853,7 @@ function lbBase() {
 }
 function lbClamp(tx, ty, s) {
   if (s <= 1.001) return { tx: 0, ty: 0 };
-  const b = lbBase();
-  let nx = tx, ny = ty;
+  const b = lbBase(); let nx = tx, ny = ty;
   const visW = b.w * s, visH = b.h * s;
   if (visW <= b.sw) nx = (b.sw - visW) / 2 - b.left;
   else { const minX = b.sw - (b.left + visW), maxX = -b.left; nx = Math.min(maxX, Math.max(minX, nx)); }
@@ -890,37 +871,32 @@ function lbResetZoom() {
   const img = $('#preview-img'); if (img) { img.style.transition = 'none'; img.style.transform = ''; }
 }
 function lbSetTrack(offset, animate) {
-  const w = lbSize().w;
-  const tr = $('#preview-track'); if (!tr) return;
+  const w = lbSize().w; const tr = $('#preview-track'); if (!tr) return;
   tr.style.transition = animate ? 'transform .22s ease' : 'none';
   tr.style.transform = `translateX(${-w + offset}px)`;
 }
 function lbToggleZoom(px, py) {
-  const img = $('#preview-img');
-  if (!img || !img.classList.contains('ready')) return;
+  const img = $('#preview-img'); if (!img || !img.classList.contains('ready')) return;
   const b = lbBase(); if (b.w <= 1 || b.h <= 1) return;
   if (lb.scale > 1.05) { lbResetZoom(); return; }
   const fitOther = b.w > b.h ? (b.sh / b.h) * 1.1 : (b.sw / b.w) * 1.1;
   const s = Math.min(5, Math.max(2.6, fitOther));
-  const mx = (px - b.left - lb.tx) / lb.scale;
-  const my = (py - b.top - lb.ty) / lb.scale;
+  const mx = (px - b.left - lb.tx) / lb.scale, my = (py - b.top - lb.ty) / lb.scale;
   const c = lbClamp(px - b.left - mx * s, py - b.top - my * s, s);
-  lb.scale = s; lb.tx = c.tx; lb.ty = c.ty;
-  lbApplyZoom(true);
+  lb.scale = s; lb.tx = c.tx; lb.ty = c.ty; lbApplyZoom(true);
   setTimeout(() => { if (img) img.style.transition = 'none'; }, 210);
 }
 function stopPreviewVideo() {
-  const v = $('#preview-video');
-  if (!v) return;
+  const v = $('#preview-video'); if (!v) return;
   try { v.pause(); } catch (e) {}
+  v.onloadedmetadata = null; v.onloadeddata = null; v.onerror = null;
   v.removeAttribute('src'); v.load();
   v.classList.add('hidden');
 }
 
 function openPreview(id) {
-  const groups = state.renderedGroups && state.renderedGroups.length ? state.renderedGroups : currentGroups();
   const order = [];
-  for (const g of groups) for (const f of g.files) order.push(f.id);
+  for (const g of state.groups) for (const f of g.items) order.push(f.id);
   let ids = Array.from(new Set(order));
   if (!ids.includes(id)) ids.push(id);
   state.previewIds = ids;
@@ -930,7 +906,6 @@ function openPreview(id) {
   document.body.classList.add('modal-open');
   renderPreview();
 }
-
 function closePreview() {
   if (!state.previewOpen && $('#preview').classList.contains('hidden')) return;
   stopPreviewVideo();
@@ -943,7 +918,6 @@ function closePreview() {
   state.previewIds = []; state.previewIdx = -1;
   if (!state.dialogOpen) document.body.classList.remove('modal-open');
 }
-
 function stepPreview(dir) {
   if (!state.previewOpen || lb.animating) return;
   const next = state.previewIdx + dir;
@@ -951,31 +925,36 @@ function stepPreview(dir) {
   stopPreviewVideo();
   if (lb.scale > 1.05) lbResetZoom();
   lb.animating = true;
-  const w = lbSize().w;
-  lbSetTrack(dir > 0 ? -w : w, true);
+  lbSetTrack(dir > 0 ? -lbSize().w : lbSize().w, true);
   setTimeout(() => { state.previewIdx = next; renderPreview(); }, 225);
 }
 
-function updatePreviewSelectBtn() {
+function updatePreviewButtons() {
   const id = state.previewIds[state.previewIdx];
-  const on = id && state.selected.has(id);
-  const btn = $('#preview-select-btn');
-  btn.classList.toggle('on', !!on);
-  $('#preview-select-text').textContent = on ? '已勾选删除' : '勾选此项';
+  const f = state.itemsById[id];
+  const locked = !!(f && f.locked);
+  const on = !locked && id && state.selected.has(id);
+  $('#preview-select-btn').classList.toggle('on', !!on);
+  $('#preview-select-text').textContent = locked ? '已锁定' : (on ? '已勾选删除' : '勾选此项');
+  const lbBtn = $('#preview-lock-btn');
+  lbBtn.classList.toggle('locked', locked);
+  lbBtn.textContent = locked ? '已锁定 🔒' : '锁定保护';
+  const extBtn = $('#preview-ext-btn');
+  const canExt = !!(f && f.kind === 'video' && window.QQCacheBridge && window.QQCacheBridge.openExternalVideo);
+  extBtn.classList.toggle('hidden', !canExt);
 }
 
 function renderPreview() {
-  stopPreviewVideo();
-  lbResetZoom();
+  stopPreviewVideo(); lbResetZoom();
   lb.mode = null; lb.animating = false; lb.dragOffset = 0; lb.axis = null; lb.lastTap = 0;
   lbSetTrack(0, false);
 
   const id = state.previewIds[state.previewIdx];
-  const f = state.files[id];
+  const f = state.itemsById[id];
   if (!f) { closePreview(); return; }
 
   const setNeighbor = (el, idx) => {
-    const nf = (idx >= 0 && idx < state.previewIds.length) ? state.files[state.previewIds[idx]] : null;
+    const nf = (idx >= 0 && idx < state.previewIds.length) ? state.itemsById[state.previewIds[idx]] : null;
     const u = nf ? previewUrlFor(nf, true) : '';
     if (u) { el.src = u; el.style.visibility = 'visible'; }
     else { el.removeAttribute('src'); el.style.visibility = 'hidden'; }
@@ -997,30 +976,20 @@ function renderPreview() {
     img.src = url;
   } else {
     loader.classList.add('hidden');
-    if (f.kind !== 'video') {
-      fb.classList.remove('hidden');
-      fb.innerHTML = `${ICON_IMAGE}<div>此缓存无法预览</div>`;
-    }
+    if (f.kind !== 'video') { fb.classList.remove('hidden'); fb.innerHTML = `${ICON_IMAGE}<div>此缓存无法预览</div>`; }
   }
 
   $('#preview-index').textContent = `${state.previewIdx + 1} / ${state.previewIds.length}`;
   $('#preview-prev').disabled = state.previewIdx <= 0;
   $('#preview-next').disabled = state.previewIdx >= state.previewIds.length - 1;
-  updatePreviewSelectBtn();
+  updatePreviewButtons();
 
-  const chats = (f.chats || []).map((cid) => (state.chatById[cid] ? state.chatById[cid].name : cid));
   const dims = (f.w && f.h) ? `<span>${f.w}×${f.h}</span>` : '';
   const dur = f.duration ? `<span>时长 ${fmtDur(f.duration)}</span>` : '';
   const bits = [`<span class="q ${esc(f.quality)}">${esc(qualityLabel(f.quality))}</span>`, `<span>${fmtBytes(f.size)}</span>`, `<span>${esc(fmtDate(f.mtime))}</span>`, dims, dur].filter(Boolean);
-  const crispPid = f.fullPreview || f.preview || '';
-  const target = crispPid ? state.files[crispPid] : null;
-  let note = '';
-  if (url && crispPid && crispPid !== id && target) note = `当前预览的是同图${qualityLabel(target.quality)}；勾选清理目标为${qualityLabel(f.quality)}。`;
-  if (!chats.length) note += (note ? ' ' : '') + '未被当前账号消息引用。';
-  const shared = chats.length > 1 ? `<div class="pv-note">共享引用：${esc(chats.join('、'))}</div>` : (chats.length === 1 ? `<div class="pv-note">所属聊天：${esc(chats[0])}</div>` : '');
   $('#preview-info').innerHTML = `<div class="pv-name">${esc(f.origName || f.name)}</div>
     <div class="pv-meta">${bits.join('')}</div>
-    <div class="pv-note">${esc(f.rel || '')}</div>${shared}${note ? `<div class="pv-note">${esc(note)}</div>` : ''}`;
+    <div class="pv-note">${esc(f.rel || '')}</div>`;
 }
 
 function initPreviewGestures() {
@@ -1047,7 +1016,6 @@ function initPreviewGestures() {
     if (lb.mode === 'pan') { lb.tx0 = lb.tx; lb.ty0 = lb.ty; }
     $('#preview-track').style.transition = 'none';
   }, { passive: true });
-
   stage.addEventListener('touchmove', (e) => {
     if (!$('#preview-video').classList.contains('hidden')) return;
     if (e.touches.length >= 2 && lb.mode === 'pinch') {
@@ -1057,8 +1025,7 @@ function initPreviewGestures() {
       const mid = { x: (t1.clientX + t2.clientX) / 2 - lb.stageLeft, y: (t1.clientY + t2.clientY) / 2 - lb.stageTop };
       const s1 = Math.min(5, Math.max(1, lb.s0 * d / lb.pinch0));
       const b = lbBase();
-      const mx = (lb.mid0.x - b.left - lb.tx0) / lb.s0;
-      const my = (lb.mid0.y - b.top - lb.ty0) / lb.s0;
+      const mx = (lb.mid0.x - b.left - lb.tx0) / lb.s0, my = (lb.mid0.y - b.top - lb.ty0) / lb.s0;
       const c = lbClamp(mid.x - b.left - mx * s1, mid.y - b.top - my * s1, s1);
       lb.scale = s1; lb.tx = c.tx; lb.ty = c.ty; lbApplyZoom(false); lb.moved = true;
       return;
@@ -1076,23 +1043,17 @@ function initPreviewGestures() {
     if (lb.mode !== 'drag') return;
     const t = e.touches[0];
     const dx = t.clientX - lb.startX, dy = t.clientY - lb.startY;
-    if (!lb.axis) {
-      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
-      lb.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
-      lb.moved = true;
-    }
+    if (!lb.axis) { if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return; lb.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y'; lb.moved = true; }
     if (lb.axis === 'x') {
       e.preventDefault();
       let off = dx;
       if ((state.previewIdx === 0 && off > 0) || (state.previewIdx >= state.previewIds.length - 1 && off < 0)) off *= 0.28;
-      lb.dragOffset = off;
-      lbSetTrack(off, false);
+      lb.dragOffset = off; lbSetTrack(off, false);
     }
     const now = Date.now(), dt = now - lb.lastT;
     if (dt > 0) lb.vel = (t.clientX - lb.lastX) / dt;
     lb.lastX = t.clientX; lb.lastY = t.clientY; lb.lastT = now;
   }, { passive: false });
-
   stage.addEventListener('touchend', (e) => {
     if (lb.mode === 'pinch') {
       if (e.touches.length < 2) {
@@ -1107,21 +1068,16 @@ function initPreviewGestures() {
       const now = Date.now();
       if (!lb.moved && now - lb.startT < 320) {
         if (lb.lastTap && now - lb.lastTap < 340 && Math.abs(lb.startX - lb.lastTapX) < 36 && Math.abs(lb.startY - lb.lastTapY) < 36) {
-          lb.lastTap = 0;
-          lbToggleZoom(lb.startX - lb.stageLeft, lb.startY - lb.stageTop);
+          lb.lastTap = 0; lbToggleZoom(lb.startX - lb.stageLeft, lb.startY - lb.stageTop);
           if (mode === 'drag') { lb.dragOffset = 0; lbSetTrack(0, true); }
           return;
         }
         lb.lastTap = now; lb.lastTapX = lb.startX; lb.lastTapY = lb.startY;
-      } else { lb.lastTap = 0; }
+      } else lb.lastTap = 0;
       if (mode === 'drag') {
         const w = lbSize().w, dx = lb.dragOffset, v = lb.vel;
-        if (Math.abs(dx) > w * 0.28 || Math.abs(v) > 0.45) {
-          const dir = (Math.abs(dx) > 8 ? dx : v) < 0 ? 1 : -1;
-          stepPreview(dir);
-        } else {
-          lb.dragOffset = 0; lbSetTrack(0, true);
-        }
+        if (Math.abs(dx) > w * 0.28 || Math.abs(v) > 0.45) stepPreview((Math.abs(dx) > 8 ? dx : v) < 0 ? 1 : -1);
+        else { lb.dragOffset = 0; lbSetTrack(0, true); }
       }
     }
   }, { passive: true });
@@ -1132,50 +1088,57 @@ function initPreviewGestures() {
   window.addEventListener('resize', () => { if (state.previewOpen) { lbResetZoom(); lbSetTrack(0, false); } });
 }
 
-/* ---------- dialogs (delete confirm & account switch) ---------- */
-function isSharedOutsideScope(f) {
-  if (!f.chats || f.chats.length <= 1) return false;
-  if (state.view === 'home' && state.batchMode) return f.chats.some((cid) => !state.selectedChats.has(cid));
-  if (state.view === 'detail' && state.detailKind === 'chat') return f.chats.some((cid) => cid !== state.chatId);
-  return true;
-}
-
-function openDeleteDialog() {
-  const st = selectionStats();
-  const files = st.ids.map((id) => state.files[id]).filter(Boolean);
-  if (!files.length) { toast('所选缓存已不存在，请重新扫描'); return; }
-  const sharedFiles = files.filter(isSharedOutsideScope);
-  state.dialogPayload = { allFiles: files, sharedCount: sharedFiles.length, skipShared: false };
-  renderDeleteDialog();
-  state.dialogOpen = true;
-  $('#dialog').classList.remove('hidden');
-  document.body.classList.add('modal-open');
+/* ---------- dialogs (delete / debug / account) ---------- */
+async function openDeleteDialog() {
+  let ids = [], scope = state.detailKind, scopeId = currentScopeId() || '';
+  if (state.view === 'home' && state.batchMode) {
+    scope = 'batch'; scopeId = Array.from(state.selectedChats).join(',');
+    try {
+      const r = await apiGet(`/api/select-ids?scope=batch&id=${encodeURIComponent(scopeId)}`);
+      if (!r || !r.ok) throw new Error((r && r.error) || '查询失败');
+      ids = r.ids || [];
+    } catch (e) { toast('查询选中聊天失败：' + (e.message || e)); return; }
+  } else {
+    ids = Array.from(state.selected.keys());
+  }
+  if (!ids.length) { toast('没有可清理的未锁定缓存'); return; }
+  try {
+    const sum = await apiPost('/api/summarize-delete', { ids, scope, scopeId });
+    if (!sum || !sum.ok) throw new Error((sum && sum.error) || '统计失败');
+    if (!sum.count) { toast('所选缓存已锁定或已不存在'); return; }
+    state.dialogPayload = { ids, scope, scopeId, sum, skipShared: false };
+    renderDeleteDialog();
+    state.dialogOpen = true;
+    $('#dialog').classList.remove('hidden');
+    document.body.classList.add('modal-open');
+  } catch (e) {
+    toast('准备清理失败：' + (e.message || e));
+  }
 }
 
 function renderDeleteDialog() {
   const dp = state.dialogPayload; if (!dp) return;
-  const active = dp.skipShared ? dp.allFiles.filter((f) => !isSharedOutsideScope(f)) : dp.allFiles;
-  const bytes = active.reduce((n, f) => n + (f.size || 0), 0);
-  const quality = {};
-  for (const f of active) quality[f.quality] = (quality[f.quality] || 0) + 1;
-  const qbits = Object.entries(quality).map(([q, n]) => `<span>${esc(qualityLabel(q))} ${n}</span>`).join('');
-  const warnHtml = dp.sharedCount > 0 ? `<div class="warn-box">
-      其中 <b>${dp.sharedCount}</b> 个文件被其它聊天共享，删除后那些聊天里的同一张图/视频也会失去本地缓存。
-      <label class="skip-shared-row"><input type="checkbox" id="skip-shared-chk" ${dp.skipShared ? 'checked' : ''}><span>跳过这 ${dp.sharedCount} 个共享文件（安全保留）</span></label>
+  const s = dp.sum;
+  const count = dp.skipShared ? Math.max(0, s.count - s.sharedCount) : s.count;
+  const bytes = dp.skipShared ? Math.max(0, s.bytes - s.sharedBytes) : s.bytes;
+  const qbits = Object.entries(s.qualityCounts || {}).map(([q, n]) => `<span>${esc(qualityLabel(q))} ${n}</span>`).join('');
+  const warnHtml = s.sharedCount > 0 ? `<div class="warn-box">
+      其中 <b>${s.sharedCount}</b> 个文件被其它聊天共享，删除后那些聊天里的同一张图/视频也会失去本地缓存。
+      <label class="skip-shared-row"><input type="checkbox" id="skip-shared-chk" ${dp.skipShared ? 'checked' : ''}><span>跳过这 ${s.sharedCount} 个共享文件（安全保留）</span></label>
     </div>` : '';
+  const lockNote = s.lockedSkipped ? `<p>已自动排除 <b>${s.lockedSkipped}</b> 个锁定保护文件。</p>` : '';
   $('#dialog-box').innerHTML = `<h3>清理所选缓存？</h3>
-    <p>将从 QQ 缓存目录永久删除 <b>${active.length}</b> 个文件，释放 <b>${fmtBytes(bytes)}</b>。只删除媒体缓存，不会改动聊天记录或 QQ 数据库。</p>
+    <p>将从 QQ 缓存目录永久删除 <b>${count}</b> 个文件，释放 <b>${fmtBytes(bytes)}</b>。只删除媒体缓存，不会改动聊天记录或 QQ 数据库。</p>
     <div class="sum">${qbits || '<span>0 项</span>'}</div>
-    ${warnHtml}
+    ${lockNote}${warnHtml}
     <p style="margin-top:8px">清理后 QQ 需要时会重新下载；过期的旧缓存可能无法恢复。</p>
-    <div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">取消</button><button class="btn danger" id="dialog-confirm" ${active.length ? '' : 'disabled'}>永久清理</button></div>`;
+    <div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">取消</button><button class="btn danger" id="dialog-confirm" ${count ? '' : 'disabled'}>永久清理</button></div>`;
 }
 
 function updateDebugIndicator() {
   const dot = $('#debug-dot');
   if (dot) dot.classList.toggle('hidden', !state.debugLog);
 }
-
 async function openDebugDialog() {
   $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>正在读取诊断信息…</p>`;
   state.dialogOpen = true;
@@ -1183,20 +1146,17 @@ async function openDebugDialog() {
   document.body.classList.add('modal-open');
   try {
     const r = await apiGet('/api/debug');
-    state.debugLog = !!r.enabled;
-    state.debugSummary = r.summary || '';
-    updateDebugIndicator();
-    renderDebugDialog(false);
+    state.debugLog = !!r.enabled; state.debugSummary = r.summary || '';
+    updateDebugIndicator(); renderDebugDialog(false);
   } catch (e) {
     $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>读取失败：${esc(e.message || e)}</p><div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">关闭</button></div>`;
   }
 }
-
 function renderDebugDialog(probing) {
   const sum = state.debugSummary || '暂无日志，点击下方「采集环境信息」或先执行一次扫描。';
   const canExport = !!(window.QQCacheBridge && window.QQCacheBridge.exportDebugLog);
   $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3>
-    <p>用于定位扫描失败、空间不足或新版本 QQ 目录变动。仅记录版本、空间与目录占用及错误日志，不含聊天正文或密钥。</p>
+    <p>仅记录版本、空间与目录占用及错误日志，不含聊天正文或密钥。</p>
     <div class="debug-switch-row">
       <div><b>开启调试日志</b><small>扫描时自动记录详细阶段、库大小与异常堆栈</small></div>
       <button id="debug-toggle-sw" class="switch ${state.debugLog ? 'on' : ''}" type="button" role="switch" aria-checked="${state.debugLog ? 'true' : 'false'}"></button>
@@ -1212,11 +1172,10 @@ function renderDebugDialog(probing) {
       <button class="btn ghost" id="dialog-cancel">关闭</button>
     </div>`;
 }
-
 function openAccountDialog() {
-  const accs = (state.index && Array.isArray(state.index.accounts)) ? state.index.accounts : [];
+  const accs = (state.summary && Array.isArray(state.summary.accounts)) ? state.summary.accounts : [];
   if (accs.length <= 1) return;
-  const curUin = state.index.account ? state.index.account.uin : '';
+  const curUin = state.summary.account ? state.summary.account.uin : '';
   $('#dialog-box').innerHTML = `<h3>切换 QQ 账号</h3>
     <p>检测到本机登录过多个 QQ 账号，默认自动选中最近活跃账号。切换后将按对应账号的聊天记录重新归类缓存。</p>
     <div class="acc-list">${accs.map((a) => `<button class="acc-opt ${a.uin === curUin ? 'active' : ''}" data-pick-uin="${esc(a.uin)}">
@@ -1227,7 +1186,6 @@ function openAccountDialog() {
   $('#dialog').classList.remove('hidden');
   document.body.classList.add('modal-open');
 }
-
 function closeDialog() {
   if (!state.dialogOpen && $('#dialog').classList.contains('hidden')) return;
   state.dialogOpen = false; state.dialogPayload = null;
@@ -1238,20 +1196,16 @@ function closeDialog() {
 async function confirmDelete() {
   const dp = state.dialogPayload;
   if (!dp) { closeDialog(); return; }
-  const targetFiles = dp.skipShared ? dp.allFiles.filter((f) => !isSharedOutsideScope(f)) : dp.allFiles;
-  const ids = targetFiles.map((f) => f.id);
+  const { ids, skipShared, scope, scopeId } = dp;
   closeDialog();
-  if (!ids.length) return;
-  toast('正在清理…', 5000);
+  toast('正在清理…', 6000);
   try {
-    const r = await apiPost('/api/delete', { ids });
+    const r = await apiPost('/api/delete', { ids, skipShared, scope, scopeId });
     if (!r || !r.ok) throw new Error((r && r.error) || '清理失败');
-    state.selected.clear();
-    state.groupAutoSel = {};
-    state.selectedChats.clear();
-    state.batchMode = false;
-    if (r.index) {
-      applyIndex(r.index, true);
+    state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {};
+    state.selectedChats.clear(); state.batchMode = false;
+    if (r.summary) {
+      applySummary(r.summary);
       toast(`已清理 ${r.deleted} 项，释放 ${fmtBytes(r.bytes || 0)}`, 2800);
     } else {
       state.afterScanToast = `已清理 ${r.deleted} 项，释放 ${fmtBytes(r.bytes || 0)}`;
@@ -1276,24 +1230,18 @@ function bindEvents() {
     const c = e.target.closest('[data-smart]');
     if (c && !c.disabled) openSmart(c.dataset.smart);
   });
-
   $('#sort-btn').addEventListener('click', () => {
     const idx = SORT_MODES.findIndex((m) => m.key === state.sort);
     state.sort = SORT_MODES[(idx + 1) % SORT_MODES.length].key;
-    LS.set('sort', state.sort);
-    renderHome();
+    LS.set('sort', state.sort); renderHome();
   });
-
   $('#batch-btn').addEventListener('click', () => {
-    if (!state.index || !state.chats.length) return;
+    if (!state.summary || !state.chats.length) return;
     state.batchMode = !state.batchMode;
     if (!state.batchMode) state.selectedChats.clear();
     renderHome();
   });
-  $('#sel-cancel-btn').addEventListener('click', () => {
-    state.batchMode = false; state.selectedChats.clear(); renderHome();
-  });
-
+  $('#sel-cancel-btn').addEventListener('click', () => { state.batchMode = false; state.selectedChats.clear(); renderHome(); });
   $('#chat-tabs').addEventListener('click', (e) => {
     const chip = e.target.closest('.chip'); if (!chip) return;
     state.tab = chip.dataset.type;
@@ -1302,7 +1250,7 @@ function bindEvents() {
   });
   $('#chat-search').addEventListener('input', (e) => {
     state.query = e.target.value || '';
-    if (state.index) { $('#chat-list').innerHTML = filteredChats().map(chatRowHtml).join(''); renderEmpty(); }
+    if (state.summary) { $('#chat-list').innerHTML = filteredChats().map(chatRowHtml).join(''); renderEmpty(); }
   });
   $('#chat-list').addEventListener('click', (e) => {
     const row = e.target.closest('.chat-row'); if (!row) return;
@@ -1310,42 +1258,39 @@ function bindEvents() {
     if (state.batchMode) {
       if (state.selectedChats.has(cid)) state.selectedChats.delete(cid); else state.selectedChats.add(cid);
       row.classList.toggle('selected', state.selectedChats.has(cid));
-      const c = row.querySelector('.check');
-      if (c) c.classList.toggle('on', state.selectedChats.has(cid));
+      const c = row.querySelector('.check'); if (c) c.classList.toggle('on', state.selectedChats.has(cid));
       updateSelectionUI();
-    } else {
-      openChat(cid);
-    }
+    } else openChat(cid);
   });
 
   $('#group-mode').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-mode]'); if (!b || state.mode === b.dataset.mode) return;
-    state.mode = b.dataset.mode; state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
-    $$('#group-mode button').forEach((x) => x.classList.toggle('active', x === b));
-    renderGroups();
+    state.mode = b.dataset.mode; state.groupAutoSel = {}; state.groupFullSel = {};
+    loadDetail();
   });
   $('#quality-chips').addEventListener('click', (e) => {
     const c = e.target.closest('[data-q]'); if (!c || state.qualityFilter === c.dataset.q) return;
-    state.qualityFilter = c.dataset.q; state.groupOpen = {}; state.groupLimit = {}; state.groupAutoSel = {};
-    $$('#quality-chips .chip').forEach((x) => x.classList.toggle('active', x === c));
-    renderGroups();
+    state.qualityFilter = c.dataset.q; state.groupAutoSel = {}; state.groupFullSel = {};
+    loadDetail();
   });
   $('#view-switch').addEventListener('click', (e) => {
     const b = e.target.closest('button[data-v]'); if (!b || state.itemView === b.dataset.v) return;
     state.itemView = b.dataset.v; LS.set('itemView', state.itemView);
     $$('#view-switch button').forEach((x) => x.classList.toggle('active', x === b));
-    renderGroups();
+    renderGroupsDom();
   });
 
   $('#groups').addEventListener('click', (e) => {
     const gc = e.target.closest('[data-group-check]');
-    if (gc) { e.stopPropagation(); toggleGroup(gc.dataset.groupCheck); return; }
+    if (gc) { e.stopPropagation(); toggleGroupFull(gc.dataset.groupCheck); return; }
     const vc = e.target.closest('[data-vis-check]');
     if (vc) { e.stopPropagation(); toggleGroupVisible(vc.dataset.visCheck); return; }
     const gt = e.target.closest('[data-group-toggle]');
     if (gt) { toggleGroupOpenInPlace(gt.dataset.groupToggle); return; }
     const more = e.target.closest('[data-more]');
-    if (more) { appendGroupMoreInPlace(more.dataset.more); return; }
+    if (more) { const k = more.dataset.more; fetchMoreGroupItems(k, groupStepLimit(), !!state.groupAutoSel[k]); return; }
+    const lk = e.target.closest('[data-lock-toggle]');
+    if (lk) { e.stopPropagation(); toggleLock(lk.dataset.lockToggle); return; }
     const itog = e.target.closest('[data-item-toggle]');
     if (itog) { e.stopPropagation(); toggleItem(itog.dataset.itemToggle); return; }
     const thumb = e.target.closest('[data-thumb]');
@@ -1354,8 +1299,8 @@ function bindEvents() {
     if (item) toggleItem(item.dataset.item);
   });
 
-  $('#select-all-btn').addEventListener('click', toggleAll);
-  $('#clear-sel-btn').addEventListener('click', () => { state.selected.clear(); state.groupAutoSel = {}; updateSelectionUI(); });
+  $('#select-all-btn').addEventListener('click', toggleAllCurrent);
+  $('#clear-sel-btn').addEventListener('click', () => { state.selected.clear(); state.groupAutoSel = {}; state.groupFullSel = {}; updateSelectionUI(); });
   $('#sel-delete-btn').addEventListener('click', openDeleteDialog);
 
   $('#dialog').addEventListener('click', async (e) => {
@@ -1366,8 +1311,7 @@ function bindEvents() {
         const r = await apiPost('/api/debug', { enabled: !state.debugLog });
         state.debugLog = !!r.enabled;
         if (r.summary != null) state.debugSummary = r.summary;
-        updateDebugIndicator();
-        renderDebugDialog(false);
+        updateDebugIndicator(); renderDebugDialog(false);
         toast(state.debugLog ? '已开启调试日志' : '已关闭调试日志');
       } catch (err) { toast('切换失败：' + (err.message || err)); }
       return;
@@ -1376,13 +1320,9 @@ function bindEvents() {
       renderDebugDialog(true);
       try {
         const r = await apiPost('/api/debug', { action: 'probe' });
-        state.debugSummary = r.summary || '';
-        renderDebugDialog(false);
+        state.debugSummary = r.summary || ''; renderDebugDialog(false);
         toast('已更新环境与目录占用信息');
-      } catch (err) {
-        renderDebugDialog(false);
-        toast('采集失败：' + (err.message || err));
-      }
+      } catch (err) { renderDebugDialog(false); toast('采集失败：' + (err.message || err)); }
       return;
     }
     if (e.target.closest('#debug-copy-btn')) {
@@ -1396,19 +1336,14 @@ function bindEvents() {
       return;
     }
     if (e.target.closest('#debug-clear-btn')) {
-      try {
-        const r = await apiPost('/api/debug', { action: 'clear' });
-        state.debugSummary = r.summary || '';
-        renderDebugDialog(false);
-        toast('历史调试日志已清空');
-      } catch (err) { toast('清空失败'); }
+      try { const r = await apiPost('/api/debug', { action: 'clear' }); state.debugSummary = r.summary || ''; renderDebugDialog(false); toast('历史调试日志已清空'); }
+      catch (err) { toast('清空失败'); }
       return;
     }
     const acc = e.target.closest('[data-pick-uin]');
     if (acc) {
-      const uin = acc.dataset.pickUin;
-      closeDialog();
-      if (state.index && state.index.account && state.index.account.uin === uin) return;
+      const uin = acc.dataset.pickUin; closeDialog();
+      if (state.summary && state.summary.account && state.summary.account.uin === uin) return;
       startScan(uin);
     }
   });
@@ -1422,24 +1357,34 @@ function bindEvents() {
   $('#preview-close').addEventListener('click', closePreview);
   $('#preview-prev').addEventListener('click', () => stepPreview(-1));
   $('#preview-next').addEventListener('click', () => stepPreview(1));
-  $('#preview-select-btn').addEventListener('click', () => {
+  $('#preview-select-btn').addEventListener('click', () => { const id = state.previewIds[state.previewIdx]; if (id) toggleItem(id); });
+  $('#preview-lock-btn').addEventListener('click', () => { const id = state.previewIds[state.previewIdx]; if (id) toggleLock(id); });
+  $('#preview-ext-btn').addEventListener('click', () => {
     const id = state.previewIds[state.previewIdx];
-    if (id) toggleItem(id);
+    if (id && window.QQCacheBridge && window.QQCacheBridge.openExternalVideo) {
+      stopPreviewVideo();
+      window.QQCacheBridge.openExternalVideo(id);
+    }
   });
   $('#preview-play-btn').addEventListener('click', () => {
     const id = state.previewIds[state.previewIdx];
-    const f = state.files[id];
+    const f = state.itemsById[id];
     if (!f || f.kind !== 'video') return;
     $('#preview-img').style.display = 'none';
     $('#preview-play-btn').classList.add('hidden');
     $('#preview-loader').classList.remove('hidden');
     const v = $('#preview-video');
+    v.onloadedmetadata = () => {
+      if (v.videoWidth === 0) {
+        toast('该视频可能为 H.265/HEVC 编码，内置播放无画面，请点下方「外部播放器」观看', 4000);
+      }
+    };
     v.onloadeddata = () => { $('#preview-loader').classList.add('hidden'); };
     v.onerror = () => {
       $('#preview-loader').classList.add('hidden');
       stopPreviewVideo();
       $('#preview-play-btn').classList.remove('hidden');
-      toast('视频播放失败（可能编码不支持或缓存损坏）', 3200);
+      toast('内置播放失败，请点下方「外部播放器」观看', 3200);
     };
     v.src = `/api/video?id=${encodeURIComponent(f.id)}&v=${f.mtime || 0}`;
     v.classList.remove('hidden');
@@ -1470,12 +1415,9 @@ window.qqcacheBack = function () {
 async function boot() {
   initTheme();
   bindEvents();
-  let st = null, idx = null;
+  let st = null, sum = null;
   try { st = await apiGet('/api/status'); } catch (e) {}
-  if (st) {
-    state.debugLog = !!st.debugLog;
-    updateDebugIndicator();
-  }
+  if (st) { state.debugLog = !!st.debugLog; updateDebugIndicator(); }
   window.addEventListener('error', (ev) => {
     if (!state.debugLog) return;
     fetch('/api/client-log', { method: 'POST', body: `JSERR: ${ev.message || ''} @${ev.filename || ''}:${ev.lineno || 0}` }).catch(() => {});
@@ -1490,15 +1432,11 @@ async function boot() {
     updateScanUI();
     pollScan();
   }
-  try { idx = await apiGet('/api/index'); } catch (e) {}
-  if (idx && !idx.empty) applyIndex(idx, false);
+  try { sum = await apiGet('/api/index'); } catch (e) {}
+  if (sum && !sum.empty) applySummary(sum);
   else if (!(st && st.running)) {
-    if (st && st.error && !st.hasIndex) {
-      state.scanError = st.error;
-      renderHome();
-    } else {
-      startScan();
-    }
+    if (st && st.error && !st.hasIndex) { state.scanError = st.error; renderHome(); }
+    else startScan();
   }
 }
 

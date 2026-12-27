@@ -2,13 +2,16 @@ package com.qqcache.cleaner;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteStatement;
 import android.os.Process;
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
@@ -19,11 +22,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -31,7 +34,10 @@ import java.util.regex.Pattern;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** Read-only QQ cache inventory + per-chat reference mapping + safe targeted delete + low-space fallback. */
+/**
+ * Streaming QQ cache scanner + SQLite index builder + safe targeted deleter.
+ * Streams inventory line-by-line straight into SQLite so 500,000+ cache files never OOM.
+ */
 final class CacheScanner {
     static final String PREFS = "qqcache_prefs";
     static final String QQ_DATA = "/data/user/0/com.tencent.mobileqq";
@@ -47,7 +53,6 @@ final class CacheScanner {
     static volatile String lastError = null;
     static final List<String> LOG = Collections.synchronizedList(new ArrayList<String>());
     static volatile long T0 = 0;
-    static volatile JSONObject INDEX = null;
     static volatile boolean DEBUG_LOG = false;
 
     private static final Pattern UID_TOKEN_RE = Pattern.compile("u_[A-Za-z0-9_-]{18,32}");
@@ -59,6 +64,7 @@ final class CacheScanner {
     private static final int PREVIEW_CACHE_MAX_ITEM = 4 * 1024 * 1024;
     private static final LinkedHashMap<String, byte[]> PREVIEW_CACHE = new LinkedHashMap<String, byte[]>(64, 0.75f, true);
     private static long previewCacheBytes = 0;
+    private static volatile String previewVideoSrc = "";
 
     static void clearPreviewCache() {
         synchronized (PREVIEW_CACHE) {
@@ -97,17 +103,15 @@ final class CacheScanner {
 
     static File workDir(Context ctx) { return new File(ctx.getFilesDir(), "cache-scan"); }
     static File debugDir(Context ctx) { return new File(workDir(ctx), "debug"); }
-    static File indexFile(Context ctx) { return new File(workDir(ctx), "index.json"); }
     static File logFile(Context ctx) { return new File(workDir(ctx), "last-scan.log"); }
     static File previewVideoFile(Context ctx) { return new File(workDir(ctx), "preview-video.mp4"); }
-    private static volatile String previewVideoSrc = "";
 
     static synchronized void clearPreviewVideo(Context ctx) {
         previewVideoSrc = "";
         try { previewVideoFile(ctx).delete(); } catch (Exception ignored) {}
     }
 
-    /** Stage a single clicked MP4 into a reusable temp file so LocalServer can serve true HTTP 206 Range requests. */
+    /** Stage a single clicked MP4 into a reusable temp file so LocalServer/VideoProvider can serve Range requests & external players. */
     static synchronized File preparePreviewVideo(Context ctx, String path, long expectedSize) throws Exception {
         File out = previewVideoFile(ctx);
         if (path.equals(previewVideoSrc) && out.isFile() && out.length() > 0) return out;
@@ -170,7 +174,6 @@ final class CacheScanner {
         try (FileOutputStream fo = new FileOutputStream(tmp)) { fo.write(s.getBytes(StandardCharsets.UTF_8)); }
         if (!tmp.renameTo(f)) { try (FileOutputStream fo2 = new FileOutputStream(f)) { fo2.write(s.getBytes(StandardCharsets.UTF_8)); } tmp.delete(); }
     }
-    static JSONObject readJson(File f) { String s = readText(f); if (s == null) return null; try { return new JSONObject(s); } catch (Exception e) { return null; } }
     static byte[] readAll(File f) throws Exception {
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
         try (FileInputStream in = new FileInputStream(f)) { byte[] b = new byte[32768]; int n; while ((n = in.read(b)) > 0) bo.write(b, 0, n); }
@@ -235,26 +238,7 @@ final class CacheScanner {
         throw new RuntimeException("找不到 su（请在 root 管理器里授权）: " + last);
     }
 
-    static String filePath(String root, JSONObject fo) {
-        if (fo == null) return "";
-        String p = fo.optString("path", "");
-        if (!p.isEmpty()) return p;
-        String rel = fo.optString("rel", "");
-        if (rel.isEmpty() || root == null || root.isEmpty()) return "";
-        return root + "/" + rel;
-    }
-
-    static String fileKind(JSONObject fo) {
-        if (fo == null) return "";
-        String k = fo.optString("kind", "");
-        if (!k.isEmpty()) return k;
-        String q = fo.optString("quality", "");
-        if ("video".equals(q)) return "video";
-        if ("video_thumb".equals(q)) return "video_thumb";
-        return "image";
-    }
-
-    /** Zero-copy streaming decrypt from a root-owned QQ database straight into plainOut (no encrypted DB copy on disk). */
+    /** Zero-copy streaming decrypt from a root-owned QQ database straight into plainOut. */
     static void rootDecryptDb(final String label, String remoteDb, String remoteWal, long dbSize, long walSize, File plainOut, File tmpWal, final String uidHash) throws Exception {
         java.lang.Process p = startRootCmd("cat -- " + shEscape(remoteDb));
         SqlCipherDecrypt.Keys keys;
@@ -283,7 +267,6 @@ final class CacheScanner {
             if (!err.isEmpty()) throw new RuntimeException("读取库失败(" + code + "): " + err);
         }
 
-        // Optional WAL apply (only copy small WAL if enough free space; delete immediately after applying)
         if (walSize > 32 && remoteWal != null && !remoteWal.isEmpty()) {
             long usable = plainOut.getParentFile() != null ? plainOut.getParentFile().getUsableSpace() : 0;
             if (walSize <= 128L * 1024 * 1024 && usable > walSize + 32L * 1024 * 1024) {
@@ -351,19 +334,6 @@ final class CacheScanner {
         }
     }
 
-    /** Stream a cache file (e.g. MP4 video) directly from root cat to HTTP OutputStream without buffering in RAM. */
-    static void rootStreamFile(String path, OutputStream out) throws Exception {
-        java.lang.Process p = startRootCmd("cat -- " + shEscape(path));
-        try (InputStream in = p.getInputStream()) {
-            byte[] b = new byte[32768]; int n;
-            while ((n = in.read(b)) > 0) out.write(b, 0, n);
-            out.flush();
-        } finally {
-            try { p.destroy(); } catch (Exception ignored) {}
-        }
-    }
-
-    /** Collect privacy-safe storage & directory breakdown (no chat contents, no keys) to diagnose blind spots. */
     static String collectDiagnostics(Context ctx) {
         StringBuilder sb = new StringBuilder();
         File work = workDir(ctx);
@@ -398,7 +368,6 @@ final class CacheScanner {
         try {
             writeText(sh, s);
             String out = runRoot(sh.getAbsolutePath(), work);
-            // Redact any full u_... UIDs or long QQ numbers inside directory names if present
             out = UID_TOKEN_RE.matcher(out).replaceAll("u_***");
             sb.append(out);
         } catch (Exception e) {
@@ -409,18 +378,6 @@ final class CacheScanner {
         String text = sb.toString();
         try { writeText(new File(debugDir(ctx), "last-diag.txt"), text); } catch (Exception ignored) {}
         return text;
-    }
-
-    static JSONObject loadIndex(Context ctx) {
-        if (INDEX != null) return INDEX;
-        JSONObject idx = readJson(indexFile(ctx));
-        if (idx == null) return null;
-        String r = idx.optString("root", "");
-        String cur = activeRoot();
-        boolean matches = cur.equals(r) || (QQ_MEDIA.equals(cur) && QQ_MEDIA_ALT.equals(r));
-        if (!matches) return null;
-        INDEX = idx;
-        return idx;
     }
 
     static boolean start(Context ctx) { return start(ctx, "", false); }
@@ -479,13 +436,11 @@ final class CacheScanner {
     static List<Identity> resolveIdentities(Map<String, Long> ntDirs, List<String> uidNames, List<String> gproNames, File fallbackDir) throws Exception {
         Set<String> targetDirs = ntDirs.keySet();
         Map<String, Identity> matched = new LinkedHashMap<String, Identity>();
-
         if (uidNames != null) {
             for (String n : uidNames) {
                 int i = n.indexOf("###");
                 if (i > 0) {
-                    String uin = n.substring(0, i).trim();
-                    String uid = n.substring(i + 3).trim();
+                    String uin = n.substring(0, i).trim(), uid = n.substring(i + 3).trim();
                     String dn = ntDirForUid(uid);
                     if (targetDirs.contains(dn)) {
                         Identity id = new Identity();
@@ -521,7 +476,6 @@ final class CacheScanner {
         if (fallbackDir != null && fallbackDir.isDirectory() && matched.size() < targetDirs.size()) {
             scanFallbackTree(fallbackDir, targetDirs, matched);
         }
-
         List<Identity> found = new ArrayList<Identity>();
         for (Map.Entry<String, Identity> en : matched.entrySet()) {
             Identity id = en.getValue();
@@ -551,13 +505,6 @@ final class CacheScanner {
         return all.get(0);
     }
 
-    static final class Inv {
-        String id = "", rel = "", path = "", name = "", origName = "", area = "", kind = "", quality = "", md5 = "", preview = "", fullPreview = "";
-        long size = 0, mtime = 0, duration = 0;
-        int w = 0, h = 0;
-        final Set<String> chats = new LinkedHashSet<String>();
-    }
-
     private static boolean isNoSpaceError(Throwable t) {
         while (t != null) {
             String m = t.getMessage();
@@ -574,9 +521,11 @@ final class CacheScanner {
         clearPreviewVideo(ctx);
         File work = workDir(ctx);
         File dbDir = new File(work, "db"), uidMeta = new File(work, "uid_meta"), plain = new File(work, "plain"), scripts = new File(work, "scripts");
+        File tmpDbFile = new File(work, "index.db.new");
         try {
             work.mkdirs();
             deleteTree(dbDir); deleteTree(uidMeta); deleteTree(plain); deleteTree(scripts);
+            tmpDbFile.delete();
             dbDir.mkdirs(); plain.mkdirs(); scripts.mkdirs();
             long usable = work.getUsableSpace();
             log("开始扫描（可用空间 " + fmtSize(usable) + (fastCacheOnly ? "，极速免解密模式" : "") + "）");
@@ -756,6 +705,7 @@ final class CacheScanner {
                 }
             }
 
+            // Stream inventory directly into SQLite index.db.new (constant RAM even for 500,000+ files!)
             phase = "扫描 QQ 缓存文件";
             String root = activeRoot();
             File sh2 = new File(scripts, "inventory.sh");
@@ -780,36 +730,12 @@ final class CacheScanner {
                     + "done\n"
                     + "echo INVENTORY_DONE\n";
             writeText(sh2, s2);
-            String out2 = runRoot(sh2.getAbsolutePath(), work);
-            if (out2.contains("INVENTORY_MISSING")) throw new RuntimeException("找不到 QQ 缓存目录：" + root);
-            if (!out2.contains("INVENTORY_DONE")) throw new RuntimeException("扫描 QQ 缓存失败: " + out2.trim());
-
-            String resolvedRoot = root;
-            for (String line : out2.split("\n")) {
-                if (line.startsWith("INVENTORY_ROOT|")) {
-                    String rr = line.substring("INVENTORY_ROOT|".length()).trim();
-                    if (isAllowedRoot(rr)) resolvedRoot = rr;
-                    break;
-                }
-            }
-
-            phase = "整理聊天缓存分类";
-            List<Inv> invs = parseInventory(out2, resolvedRoot);
-            long bRaw = 0, bImg = 0, bThumb = 0, bVid = 0;
-            for (Inv f : invs) {
-                if ("raw".equals(f.quality)) bRaw += f.size;
-                else if ("img".equals(f.quality)) bImg += f.size;
-                else if ("thumb".equals(f.quality)) bThumb += f.size;
-                else bVid += f.size;
-            }
-            log("扫描到 " + invs.size() + " 个缓存文件 (raw=" + fmtSize(bRaw) + ", img=" + fmtSize(bImg) + ", thumb=" + fmtSize(bThumb) + ", video=" + fmtSize(bVid) + ")");
-            JSONObject idx = buildIndex(res, id, allIds, invs, resolvedRoot, lowSpaceMode, lowSpaceReason);
-            writeText(indexFile(ctx), idx.toString());
-            INDEX = idx;
-            log("分类完成: " + idx.optJSONArray("chats").length() + " 个分类，共 " + fmtSize(idx.optLong("totalBytes")));
+            streamInventoryToDb(ctx, sh2, root, res, id, allIds, lowSpaceMode, lowSpaceReason, tmpDbFile);
+            CacheStore.installBuiltDb(ctx, tmpDbFile);
             if (DEBUG_LOG) collectDiagnostics(ctx);
             log("扫描完成");
         } catch (Throwable t) {
+            tmpDbFile.delete();
             lastError = t.getMessage() == null ? t.toString() : t.getMessage();
             log("失败: " + lastError);
             if (DEBUG_LOG) {
@@ -834,373 +760,303 @@ final class CacheScanner {
         }
     }
 
-    static List<Inv> parseInventory(String out, String root) {
-        Map<String, Inv> uniq = new LinkedHashMap<String, Inv>();
-        if (out == null) return new ArrayList<Inv>();
-        for (String line : out.split("\n")) {
-            if (line.isEmpty() || line.startsWith("INVENTORY_")) continue;
-            int p1 = line.indexOf('|'); if (p1 <= 0) continue;
-            int p2 = line.indexOf('|', p1 + 1); if (p2 <= p1 + 1) continue;
-            String ss = line.substring(0, p1), ms = line.substring(p1 + 1, p2), path = line.substring(p2 + 1);
-            if (!path.startsWith(root + "/")) continue;
-            long size, mtime;
-            try { size = Long.parseLong(ss); mtime = Long.parseLong(ms); } catch (Exception e) { continue; }
-            String rel = path.substring(root.length() + 1);
-            String area = "", kind = "", quality = "";
-            if (rel.startsWith("chatpic/chatraw/")) { area = "chatraw"; kind = "image"; quality = "raw"; }
-            else if (rel.startsWith("chatpic/chatimg/")) { area = "chatimg"; kind = "image"; quality = "img"; }
-            else if (rel.startsWith("chatpic/chatthumb/")) { area = "chatthumb"; kind = "image"; quality = "thumb"; }
-            else if (rel.startsWith("shortvideo/thumbs/")) { area = "shortvideo"; kind = "video_thumb"; quality = "video_thumb"; }
-            else if (rel.startsWith("shortvideo/")) { area = "shortvideo"; kind = "video"; quality = "video"; }
-            else continue;
-            Inv f = new Inv();
-            f.rel = rel; f.path = path; f.area = area; f.kind = kind; f.quality = quality;
-            f.name = rel.substring(rel.lastIndexOf('/') + 1);
-            f.size = size; f.mtime = mtime;
-            if ("video".equals(kind)) {
-                String base = f.name;
-                if (base.endsWith(".mp4")) base = base.substring(0, base.length() - 4);
-                if (base.matches("[0-9a-fA-F]{32}")) f.md5 = base.toLowerCase(Locale.US);
-            } else if ("video_thumb".equals(kind)) {
-                int us = f.name.indexOf("_0.");
-                if (us > 0) {
-                    String h = f.name.substring(0, us);
-                    if (h.matches("[0-9a-fA-F]{32}")) f.md5 = h.toLowerCase(Locale.US);
-                }
-            }
-            uniq.put(rel, f);
-        }
-        List<Inv> list = new ArrayList<Inv>(uniq.values());
-        Collections.sort(list, (a, b) -> a.rel.compareTo(b.rel));
-        for (int i = 0; i < list.size(); i++) list.get(i).id = "f" + (i + 1);
-        return list;
-    }
-
-    static void collectRefs(JSONArray segs, Set<String> images, Set<String> videos) throws Exception {
-        if (segs == null) return;
-        for (int i = 0; i < segs.length(); i++) {
-            JSONObject s = segs.optJSONObject(i); if (s == null) continue;
-            String k = s.optString("k", "");
-            if ("image".equals(k) || "sticker".equals(k)) {
-                String m = s.optString("md5", "").toLowerCase(Locale.US);
-                if (!m.isEmpty()) images.add(m);
-            } else if ("video".equals(k)) {
-                String m = s.optString("md5", "").toLowerCase(Locale.US);
-                if (!m.isEmpty()) videos.add(m);
-            }
-            JSONArray items = s.optJSONArray("items");
-            if (items != null) for (int j = 0; j < items.length(); j++) {
-                JSONObject it = items.optJSONObject(j); if (it != null) collectRefs(it.optJSONArray("segments"), images, videos);
-            }
-        }
-    }
-
-    static JSONObject buildIndex(QqParser.Result res, Identity id, List<Identity> allIds, List<Inv> invs, String root) throws Exception {
-        return buildIndex(res, id, allIds, invs, root, false, "");
-    }
-
-    static JSONObject buildIndex(QqParser.Result res, Identity id, List<Identity> allIds, List<Inv> invs, String root, boolean lowSpaceMode, String lowSpaceReason) throws Exception {
-        Map<String, Inv> byRel = new HashMap<String, Inv>();
-        Map<String, Inv> byFolderName = new HashMap<String, Inv>();
-        for (Inv f : invs) {
-            byRel.put(f.rel, f);
-            if (f.area.startsWith("chat")) byFolderName.put(f.area + "/" + f.name, f);
-        }
-        List<JSONObject> chats = new ArrayList<JSONObject>();
-        Map<String, Set<String>> chatFiles = new LinkedHashMap<String, Set<String>>();
-
+    /** Stream inventory.sh line-by-line into a fresh SQLite DB without ever holding all files in Java RAM. */
+    private static void streamInventoryToDb(Context ctx, File sh2, String initialRoot, QqParser.Result res,
+                                            Identity id, List<Identity> allIds, boolean lowSpaceMode, String lowSpaceReason,
+                                            File tmpDbFile) throws Exception {
+        // Build compact reverse lookup ONLY for referenced MD5s
+        Map<String, String> imgKeyToMd5 = new HashMap<String, String>();
+        Map<String, List<String>> md5ToImgChats = new HashMap<String, List<String>>();
+        Map<String, List<String>> md5ToVidChats = new HashMap<String, List<String>>();
+        Map<String, QqParser.ChatRefs> chatMeta = new LinkedHashMap<String, QqParser.ChatRefs>();
         if (res != null && res.chats != null) {
             for (QqParser.ChatRefs cr : res.chats) {
                 if (cr == null || cr.id == null || cr.id.isEmpty()) continue;
-                String type = "c2c".equals(cr.chatType) ? "c2c" : "group";
-                String name = cr.name == null ? "" : cr.name.trim();
-                String peerUin = cr.peerUin == null ? "" : cr.peerUin;
-                if (name.isEmpty()) name = "c2c".equals(type) ? (peerUin.isEmpty() ? cr.id : peerUin) : cr.id;
-                Set<String> fileIds = new LinkedHashSet<String>();
+                chatMeta.put(cr.id, cr);
                 for (String m : cr.images) {
-                    String up = m.toUpperCase(Locale.US);
-                    for (String folder : new String[]{"chatraw", "chatimg", "chatthumb"}) {
-                        Inv f = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, up));
-                        if (f == null) f = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, m));
-                        if (f != null) { f.md5 = m; addOwner(f, cr.id, fileIds); }
+                    List<String> list = md5ToImgChats.get(m);
+                    if (list == null) {
+                        list = new ArrayList<String>(2);
+                        md5ToImgChats.put(m, list);
+                        String up = m.toUpperCase(Locale.US);
+                        imgKeyToMd5.put("raw/" + CacheName.cacheName("chatraw", up), m);
+                        imgKeyToMd5.put("img/" + CacheName.cacheName("chatimg", up), m);
+                        imgKeyToMd5.put("thumb/" + CacheName.cacheName("chatthumb", up), m);
+                        imgKeyToMd5.put("img/" + CacheName.cacheName("chatimg", m), m);
                     }
+                    list.add(cr.id);
                 }
                 for (String m : cr.videos) {
-                    String[] rels = {
-                        "shortvideo/" + m + "/" + m + ".mp4",
-                        "shortvideo/thumbs/" + m + "_0.png",
-                        "shortvideo/thumbs/" + m + "_0.jpg"
-                    };
-                    for (String rel : rels) {
-                        Inv f = byRel.get(rel);
-                        if (f != null) { if (f.md5.isEmpty()) f.md5 = m; addOwner(f, cr.id, fileIds); }
+                    List<String> list = md5ToVidChats.get(m);
+                    if (list == null) { list = new ArrayList<String>(2); md5ToVidChats.put(m, list); }
+                    list.add(cr.id);
+                }
+                cr.images.clear();
+                cr.videos.clear();
+            }
+        }
+        Set<String> lockedSet = CacheStore.getLockedRels(ctx);
+        Map<String, String[]> md5Slots = new HashMap<String, String[]>(); // md5 -> [rawId, imgId, thumbId, vidId, vthumbId]
+        Map<String, long[]> chatStats = new LinkedHashMap<String, long[]>(); // chatId -> [count, bytes, lastMtime]
+
+        SQLiteDatabase outDb = SQLiteDatabase.openOrCreateDatabase(tmpDbFile, null);
+        boolean ok = false;
+        try {
+            outDb.execSQL("PRAGMA synchronous=OFF");
+            outDb.execSQL("PRAGMA journal_mode=OFF");
+            outDb.execSQL("PRAGMA temp_store=FILE");
+            CacheStore.createSchema(outDb);
+            outDb.beginTransaction();
+
+            SQLiteStatement insFile = outDb.compileStatement(
+                    "INSERT OR IGNORE INTO files(id,rel,quality,size,mtime,month,size_tier,md5,orig_name,w,h,duration,preview,full_preview,chat_count,first_chat,locked) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+            SQLiteStatement insCf = outDb.compileStatement("INSERT OR IGNORE INTO chat_files(chat_id,file_id) VALUES(?,?)");
+
+            SimpleDateFormat monthFmt = new SimpleDateFormat("yyyy-MM", Locale.US);
+            monthFmt.setTimeZone(TimeZone.getDefault());
+            Date dateBuf = new Date();
+
+            String resolvedRoot = initialRoot;
+            boolean sawDone = false, sawMissing = false;
+            int seq = 0;
+            long totalBytes = 0, bRaw = 0, bImg = 0, bThumb = 0, bVid = 0;
+
+            java.lang.Process p = startRootCmd("sh " + shEscape(sh2.getAbsolutePath()));
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8), 65536)) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.isEmpty()) continue;
+                    if (line.equals("INVENTORY_MISSING")) { sawMissing = true; continue; }
+                    if (line.equals("INVENTORY_DONE")) { sawDone = true; continue; }
+                    if (line.startsWith("INVENTORY_ROOT|")) {
+                        String rr = line.substring("INVENTORY_ROOT|".length()).trim();
+                        if (isAllowedRoot(rr)) resolvedRoot = rr;
+                        continue;
+                    }
+                    int p1 = line.indexOf('|'); if (p1 <= 0) continue;
+                    int p2 = line.indexOf('|', p1 + 1); if (p2 <= p1 + 1) continue;
+                    String path = line.substring(p2 + 1);
+                    if (!path.startsWith(resolvedRoot + "/")) continue;
+                    long size, mtime;
+                    try { size = Long.parseLong(line.substring(0, p1)); mtime = Long.parseLong(line.substring(p1 + 1, p2)); }
+                    catch (Exception e) { continue; }
+                    String rel = path.substring(resolvedRoot.length() + 1);
+                    String quality;
+                    int slotIdx;
+                    if (rel.startsWith("chatpic/chatraw/")) { quality = "raw"; slotIdx = 0; bRaw += size; }
+                    else if (rel.startsWith("chatpic/chatimg/")) { quality = "img"; slotIdx = 1; bImg += size; }
+                    else if (rel.startsWith("chatpic/chatthumb/")) { quality = "thumb"; slotIdx = 2; bThumb += size; }
+                    else if (rel.startsWith("shortvideo/thumbs/")) { quality = "video_thumb"; slotIdx = 4; bVid += size; }
+                    else if (rel.startsWith("shortvideo/")) { quality = "video"; slotIdx = 3; bVid += size; }
+                    else continue;
+
+                    seq++;
+                    totalBytes += size;
+                    String fid = "f" + seq;
+                    int sl = rel.lastIndexOf('/');
+                    String fname = sl >= 0 ? rel.substring(sl + 1) : rel;
+
+                    String md5 = "";
+                    List<String> owners = null;
+                    if (slotIdx <= 2) {
+                        String m = imgKeyToMd5.get(quality + "/" + fname);
+                        if (m != null) { md5 = m; owners = md5ToImgChats.get(m); }
+                    } else if (slotIdx == 3) {
+                        String base = fname.endsWith(".mp4") ? fname.substring(0, fname.length() - 4) : fname;
+                        if (base.length() == 32 && base.matches("[0-9a-fA-F]{32}")) {
+                            md5 = base.toLowerCase(Locale.US);
+                            owners = md5ToVidChats.get(md5);
+                        }
+                    } else if (slotIdx == 4) {
+                        int us = fname.indexOf("_0.");
+                        if (us == 32) {
+                            String h = fname.substring(0, us);
+                            if (h.matches("[0-9a-fA-F]{32}")) {
+                                md5 = h.toLowerCase(Locale.US);
+                                owners = md5ToVidChats.get(md5);
+                            }
+                        }
+                    }
+
+                    String firstChat;
+                    int chatCount;
+                    if (owners != null && !owners.isEmpty()) {
+                        firstChat = owners.get(0);
+                        chatCount = owners.size();
+                        for (int oi = 0; oi < owners.size(); oi++) {
+                            String cid = owners.get(oi);
+                            insCf.bindString(1, cid); insCf.bindString(2, fid); insCf.executeInsert();
+                            bumpChatStat(chatStats, cid, size, mtime);
+                        }
+                    } else if (lowSpaceMode || res == null) {
+                        String bucket = (slotIdx == 3 || slotIdx == 4) ? "area_video" : (slotIdx == 0 ? "area_raw" : (slotIdx == 1 ? "area_img" : "area_thumb"));
+                        firstChat = bucket; chatCount = 1;
+                        insCf.bindString(1, bucket); insCf.bindString(2, fid); insCf.executeInsert();
+                        bumpChatStat(chatStats, bucket, size, mtime);
+                    } else {
+                        firstChat = "other"; chatCount = 1;
+                        insCf.bindString(1, "other"); insCf.bindString(2, fid); insCf.executeInsert();
+                        bumpChatStat(chatStats, "other", size, mtime);
+                    }
+
+                    String origName = ""; int w = 0, h = 0; long dur = 0;
+                    if (!md5.isEmpty()) {
+                        String[] slots = md5Slots.get(md5);
+                        if (slots == null) { slots = new String[5]; md5Slots.put(md5, slots); }
+                        slots[slotIdx] = fid;
+                        if (res != null) {
+                            QqParser.MediaMeta mm = res.mediaMeta.get(md5);
+                            if (mm != null) { origName = mm.origName; w = mm.w; h = mm.h; dur = mm.duration; }
+                        }
+                    }
+
+                    String month;
+                    if (mtime > 0) { dateBuf.setTime(mtime * 1000L); month = monthFmt.format(dateBuf); }
+                    else month = "0000-00";
+                    String pv = (slotIdx == 3) ? "" : fid;
+
+                    insFile.bindString(1, fid);
+                    insFile.bindString(2, rel);
+                    insFile.bindString(3, quality);
+                    insFile.bindLong(4, size);
+                    insFile.bindLong(5, mtime);
+                    insFile.bindString(6, month);
+                    insFile.bindString(7, CacheStore.sizeTier(size));
+                    insFile.bindString(8, md5);
+                    insFile.bindString(9, origName);
+                    insFile.bindLong(10, w);
+                    insFile.bindLong(11, h);
+                    insFile.bindLong(12, dur);
+                    insFile.bindString(13, pv);
+                    insFile.bindString(14, "");
+                    insFile.bindLong(15, chatCount);
+                    insFile.bindString(16, firstChat);
+                    insFile.bindLong(17, lockedSet.contains(rel) ? 1L : 0L);
+                    insFile.executeInsert();
+
+                    if ((seq % 8000) == 0) {
+                        phase = "扫描 QQ 缓存 (" + seq + " 项 · " + fmtSize(totalBytes) + ")";
                     }
                 }
-                if (fileIds.isEmpty()) continue;
-                JSONObject co = new JSONObject();
-                co.put("id", cr.id); co.put("type", type); co.put("name", name);
-                if (!peerUin.isEmpty()) co.put("peerUin", peerUin);
-                co.put("memberCount", cr.memberCount);
-                co.put("fileIds", new JSONArray(fileIds));
-                chatFiles.put(cr.id, fileIds); chats.add(co);
+            } finally {
+                try { p.destroy(); } catch (Exception ignored) {}
             }
-        }
+            p.waitFor();
+            if (sawMissing) throw new RuntimeException("找不到 QQ 缓存目录：" + resolvedRoot);
+            if (!sawDone) throw new RuntimeException("扫描 QQ 缓存未正常结束");
 
-        for (Inv f : invs) {
-            if (!f.md5.isEmpty() && res != null && res.mediaMeta != null) {
-                QqParser.MediaMeta mm = res.mediaMeta.get(f.md5);
-                if (mm != null) { f.origName = mm.origName; f.w = mm.w; f.h = mm.h; f.duration = mm.duration; }
-            }
-            if ("image".equals(f.kind) && !f.md5.isEmpty()) {
-                String up = f.md5.toUpperCase(Locale.US);
-                Inv fast = null, crisp = null;
-                for (String folder : new String[]{"chatthumb", "chatimg", "chatraw"}) {
-                    Inv c = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, up));
-                    if (c == null) c = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, f.md5));
-                    if (c != null) { fast = c; break; }
+            log("扫描到 " + seq + " 个缓存文件 (raw=" + fmtSize(bRaw) + ", img=" + fmtSize(bImg) + ", thumb=" + fmtSize(bThumb) + ", video=" + fmtSize(bVid) + ")");
+
+            // Update preview/full_preview pointers for multi-quality MD5s
+            phase = "建立缓存索引";
+            SQLiteStatement updPv = outDb.compileStatement("UPDATE files SET preview=?, full_preview=? WHERE id=?");
+            for (String[] s : md5Slots.values()) {
+                // s = [raw, img, thumb, vid, vthumb]
+                String fast = s[2] != null ? s[2] : (s[1] != null ? s[1] : s[0]);
+                String crisp = s[1] != null ? s[1] : (s[0] != null ? s[0] : s[2]);
+                if (fast != null) {
+                    for (int k = 0; k < 3; k++) {
+                        if (s[k] == null) continue;
+                        String fpv = (crisp != null && !crisp.equals(fast)) ? crisp : "";
+                        if (!fast.equals(s[k]) || !fpv.isEmpty()) {
+                            updPv.bindString(1, fast); updPv.bindString(2, fpv); updPv.bindString(3, s[k]);
+                            updPv.executeUpdateDelete();
+                        }
+                    }
                 }
-                for (String folder : new String[]{"chatimg", "chatraw", "chatthumb"}) {
-                    Inv c = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, up));
-                    if (c == null) c = findChatpic(byRel, byFolderName, folder, CacheName.cacheName(folder, f.md5));
-                    if (c != null) { crisp = c; break; }
+                if (s[3] != null && s[4] != null) {
+                    updPv.bindString(1, s[4]); updPv.bindString(2, ""); updPv.bindString(3, s[3]);
+                    updPv.executeUpdateDelete();
                 }
-                if (fast != null) f.preview = fast.id;
-                if (crisp != null) f.fullPreview = crisp.id;
-            } else if ("video".equals(f.kind)) {
-                if (!f.md5.isEmpty()) {
-                    Inv t = byRel.get("shortvideo/thumbs/" + f.md5 + "_0.png");
-                    if (t == null) t = byRel.get("shortvideo/thumbs/" + f.md5 + "_0.jpg");
-                    if (t != null) { f.preview = t.id; f.fullPreview = t.id; }
+            }
+            md5Slots.clear();
+
+            // Write chats table
+            SQLiteStatement insChat = outDb.compileStatement("INSERT INTO chats(id,type,name,peer_uin,member_count,file_count,total_bytes,last_mtime) VALUES(?,?,?,?,?,?,?,?)");
+            for (Map.Entry<String, long[]> en : chatStats.entrySet()) {
+                String cid = en.getKey();
+                long[] st = en.getValue();
+                if (st[0] <= 0) continue;
+                String type = "other", name = cid, peerUin = ""; int mc = 0;
+                if ("other".equals(cid)) name = "未归属缓存";
+                else if ("area_video".equals(cid)) name = "视频缓存";
+                else if ("area_raw".equals(cid)) name = "高清原图缓存";
+                else if ("area_img".equals(cid)) name = "压缩图缓存";
+                else if ("area_thumb".equals(cid)) name = "缩略图与封面缓存";
+                else {
+                    QqParser.ChatRefs cr = chatMeta.get(cid);
+                    if (cr != null) {
+                        type = "c2c".equals(cr.chatType) ? "c2c" : "group";
+                        name = (cr.name == null || cr.name.trim().isEmpty()) ? ("c2c".equals(type) && !cr.peerUin.isEmpty() ? cr.peerUin : cid) : cr.name.trim();
+                        peerUin = cr.peerUin == null ? "" : cr.peerUin;
+                        mc = cr.memberCount;
+                    }
                 }
-            } else if ("video_thumb".equals(f.kind) || ("image".equals(f.kind) && f.md5.isEmpty())) {
-                f.preview = f.id; f.fullPreview = f.id;
+                insChat.bindString(1, cid); insChat.bindString(2, type); insChat.bindString(3, name);
+                insChat.bindString(4, peerUin); insChat.bindLong(5, mc);
+                insChat.bindLong(6, st[0]); insChat.bindLong(7, st[1]); insChat.bindLong(8, st[2]);
+                insChat.executeInsert();
             }
-        }
 
-        if (lowSpaceMode && chats.isEmpty()) {
-            // In low-space cache-only mode, group cleanly by media cache area so the user can immediately clean huge videos/raws
-            String[][] buckets = {
-                {"area_video", "视频缓存", "video"},
-                {"area_raw", "高清原图缓存", "raw"},
-                {"area_img", "压缩图缓存", "img"},
-                {"area_thumb", "缩略图与封面缓存", "thumb"},
-            };
-            for (String[] b : buckets) {
-                Set<String> ids = new LinkedHashSet<String>();
-                for (Inv f : invs) {
-                    boolean hit = ("video".equals(b[2]) && ("video".equals(f.quality) || "video_thumb".equals(f.quality)))
-                            || b[2].equals(f.quality);
-                    if (hit) { f.chats.add(b[0]); ids.add(f.id); }
-                }
-                if (ids.isEmpty()) continue;
-                JSONObject co = new JSONObject();
-                co.put("id", b[0]); co.put("type", "other"); co.put("name", b[1]); co.put("memberCount", 0);
-                co.put("fileIds", new JSONArray(ids));
-                chatFiles.put(b[0], ids); chats.add(co);
+            // Write meta table
+            JSONObject account = new JSONObject();
+            account.put("uin", id == null ? "" : (id.uin.isEmpty() ? id.ntDirName : id.uin));
+            account.put("nickname", (res == null || res.profile == null) ? "" : res.profile.optString("nickname", ""));
+            JSONArray accs = new JSONArray();
+            if (allIds != null) for (Identity ai : allIds) {
+                JSONObject ao = new JSONObject();
+                ao.put("uin", ai.uin.isEmpty() ? ai.ntDirName : ai.uin);
+                ao.put("active", id != null && ai.ntDirName.equals(id.ntDirName));
+                accs.put(ao);
             }
-        } else {
-            Set<String> otherIds = new LinkedHashSet<String>();
-            for (Inv f : invs) if (f.chats.isEmpty()) otherIds.add(f.id);
-            if (!otherIds.isEmpty()) {
-                JSONObject other = new JSONObject();
-                other.put("id", "other"); other.put("type", "other"); other.put("name", "未归属缓存"); other.put("memberCount", 0);
-                other.put("fileIds", new JSONArray(otherIds));
-                chatFiles.put("other", otherIds); chats.add(other);
-            }
-        }
+            SQLiteStatement insMeta = outDb.compileStatement("INSERT INTO meta(k,v) VALUES(?,?)");
+            putMeta(insMeta, "root", resolvedRoot);
+            putMeta(insMeta, "scannedAt", String.valueOf(System.currentTimeMillis() / 1000L));
+            putMeta(insMeta, "lowSpace", lowSpaceMode ? "1" : "0");
+            putMeta(insMeta, "lowSpaceReason", lowSpaceReason == null ? "" : lowSpaceReason);
+            putMeta(insMeta, "testRoot", !CUSTOM_ROOT.isEmpty() ? "1" : "0");
+            putMeta(insMeta, "accountJson", account.toString());
+            putMeta(insMeta, "accountsJson", accs.toString());
 
-        Map<String, Inv> byId = new HashMap<String, Inv>();
-        for (Inv f : invs) byId.put(f.id, f);
-        for (JSONObject co : chats) {
-            Set<String> ids = chatFiles.get(co.getString("id"));
-            long total = 0, last = 0;
-            for (String fid : ids) { Inv f = byId.get(fid); if (f != null) { total += f.size; last = Math.max(last, f.mtime); } }
-            co.put("fileCount", ids.size()); co.put("totalBytes", total); co.put("lastMtime", last);
+            CacheStore.createIndexes(outDb);
+            outDb.setTransactionSuccessful();
+            outDb.endTransaction();
+            outDb.execSQL("PRAGMA journal_mode=DELETE");
+            outDb.execSQL("PRAGMA synchronous=NORMAL");
+            ok = true;
+            log("索引建立完成: " + chatStats.size() + " 个分类，共 " + fmtSize(totalBytes));
+        } finally {
+            try { if (outDb.inTransaction()) outDb.endTransaction(); } catch (Exception ignored) {}
+            try { outDb.close(); } catch (Exception ignored) {}
+            if (!ok) tmpDbFile.delete();
         }
-
-        JSONObject idx = new JSONObject();
-        idx.put("schema", 2);
-        idx.put("scannedAt", System.currentTimeMillis() / 1000);
-        idx.put("lowSpace", lowSpaceMode);
-        if (lowSpaceMode && lowSpaceReason != null) idx.put("lowSpaceReason", lowSpaceReason);
-        JSONObject account = new JSONObject();
-        account.put("uin", id == null ? "" : (id.uin.isEmpty() ? id.ntDirName : id.uin));
-        account.put("nickname", (res == null || res.profile == null) ? "" : res.profile.optString("nickname", ""));
-        idx.put("account", account);
-        JSONArray accs = new JSONArray();
-        if (allIds != null) for (Identity ai : allIds) {
-            JSONObject ao = new JSONObject();
-            String key = ai.uin.isEmpty() ? ai.ntDirName : ai.uin;
-            ao.put("uin", key);
-            ao.put("active", id != null && ai.ntDirName.equals(id.ntDirName));
-            accs.put(ao);
-        }
-        idx.put("accounts", accs);
-        idx.put("root", root);
-        idx.put("testRoot", !CUSTOM_ROOT.isEmpty());
-        long totalBytes = 0;
-        for (Inv f : invs) totalBytes += f.size;
-        idx.put("totalFiles", invs.size()); idx.put("totalBytes", totalBytes);
-
-        JSONObject fm = new JSONObject();
-        for (Inv f : invs) {
-            JSONObject fo = new JSONObject();
-            // Compact schema (path/name/area/kind derived from root + rel + quality to halve JSON size on 100k+ caches)
-            fo.put("rel", f.rel);
-            fo.put("quality", f.quality);
-            fo.put("size", f.size);
-            fo.put("mtime", f.mtime);
-            if (!f.origName.isEmpty()) fo.put("origName", f.origName);
-            if (f.w > 0 && f.h > 0) { fo.put("w", f.w); fo.put("h", f.h); }
-            if (f.duration > 0) fo.put("duration", f.duration);
-            if (!f.md5.isEmpty()) fo.put("md5", f.md5);
-            if (!f.chats.isEmpty()) {
-                JSONArray chs = new JSONArray(); for (String c : f.chats) chs.put(c);
-                fo.put("chats", chs);
-            }
-            if (!f.preview.isEmpty()) fo.put("preview", f.preview);
-            if (!f.fullPreview.isEmpty() && !f.fullPreview.equals(f.preview)) fo.put("fullPreview", f.fullPreview);
-            fm.put(f.id, fo);
-        }
-        idx.put("files", fm);
-        JSONArray ca = new JSONArray();
-        for (JSONObject co : chats) ca.put(co);
-        idx.put("chats", ca);
-        return idx;
     }
 
-    static Inv findChatpic(Map<String, Inv> byRel, Map<String, Inv> byFolderName, String folder, String name) {
-        Inv f = byRel.get("chatpic/" + folder + "/" + name);
-        if (f != null) return f;
-        return byFolderName.get(folder + "/" + name);
+    private static void bumpChatStat(Map<String, long[]> map, String cid, long size, long mtime) {
+        long[] st = map.get(cid);
+        if (st == null) { st = new long[]{0L, 0L, 0L}; map.put(cid, st); }
+        st[0]++; st[1] += size; if (mtime > st[2]) st[2] = mtime;
     }
 
-    static void addOwner(Inv f, String chatId, Set<String> fileIds) {
-        f.chats.add(chatId);
-        fileIds.add(f.id);
+    private static void putMeta(SQLiteStatement st, String k, String v) {
+        st.bindString(1, k); st.bindString(2, v); st.executeInsert();
     }
 
-    static JSONObject pruneIndex(JSONObject idx, Set<String> removedIds) throws Exception {
-        if (idx == null || removedIds == null || removedIds.isEmpty()) return idx;
-        JSONObject files = idx.optJSONObject("files");
-        if (files == null) return idx;
-        for (String fid : removedIds) files.remove(fid);
-
-        Map<String, Map<String, String>> byMd5 = new HashMap<String, Map<String, String>>();
-        Iterator<String> keys = files.keys();
-        long totalBytes = 0; int totalFiles = 0;
-        while (keys.hasNext()) {
-            String fid = keys.next();
-            JSONObject fo = files.optJSONObject(fid);
-            if (fo == null) continue;
-            totalFiles++;
-            totalBytes += fo.optLong("size", 0);
-            String md5 = fo.optString("md5", "");
-            if (!md5.isEmpty()) {
-                Map<String, String> qm = byMd5.get(md5);
-                if (qm == null) { qm = new HashMap<String, String>(); byMd5.put(md5, qm); }
-                qm.put(fo.optString("quality", ""), fid);
-            }
-        }
-        Iterator<String> keys2 = files.keys();
-        while (keys2.hasNext()) {
-            String fid = keys2.next();
-            JSONObject fo = files.optJSONObject(fid);
-            if (fo == null) continue;
-            String pv = fo.optString("preview", "");
-            String fpv = fo.optString("fullPreview", "");
-            boolean pvBroken = !pv.isEmpty() && !files.has(pv);
-            boolean fpvBroken = !fpv.isEmpty() && !files.has(fpv);
-            if (pvBroken || fpvBroken) {
-                String kind = fileKind(fo);
-                String md5 = fo.optString("md5", "");
-                Map<String, String> qm = md5.isEmpty() ? null : byMd5.get(md5);
-                if ("image".equals(kind)) {
-                    String nextPv = pickQuality(qm, "thumb", "img", "raw");
-                    if (nextPv.isEmpty()) nextPv = fid;
-                    String nextFpv = pickQuality(qm, "img", "raw", "thumb");
-                    if (nextFpv.isEmpty()) nextFpv = fid;
-                    fo.put("preview", nextPv);
-                    if (!nextFpv.equals(nextPv)) fo.put("fullPreview", nextFpv); else fo.remove("fullPreview");
-                } else if ("video".equals(kind)) {
-                    String vt = qm == null ? "" : (qm.containsKey("video_thumb") ? qm.get("video_thumb") : "");
-                    if (vt != null && !vt.isEmpty()) fo.put("preview", vt); else fo.remove("preview");
-                    fo.remove("fullPreview");
-                }
-            }
-        }
-
-        JSONArray oldChats = idx.optJSONArray("chats");
-        JSONArray newChats = new JSONArray();
-        if (oldChats != null) {
-            for (int i = 0; i < oldChats.length(); i++) {
-                JSONObject co = oldChats.optJSONObject(i); if (co == null) continue;
-                JSONArray fids = co.optJSONArray("fileIds"); if (fids == null) continue;
-                JSONArray kept = new JSONArray();
-                long cBytes = 0, cLast = 0;
-                for (int j = 0; j < fids.length(); j++) {
-                    String fid = fids.optString(j, "");
-                    JSONObject fo = files.optJSONObject(fid);
-                    if (fo == null) continue;
-                    kept.put(fid);
-                    cBytes += fo.optLong("size", 0);
-                    cLast = Math.max(cLast, fo.optLong("mtime", 0));
-                }
-                if (kept.length() == 0) continue;
-                co.put("fileIds", kept);
-                co.put("fileCount", kept.length());
-                co.put("totalBytes", cBytes);
-                co.put("lastMtime", cLast);
-                newChats.put(co);
-            }
-        }
-        idx.put("chats", newChats);
-        idx.put("totalFiles", totalFiles);
-        idx.put("totalBytes", totalBytes);
-        return idx;
-    }
-
-    private static String pickQuality(Map<String, String> qm, String... order) {
-        if (qm == null) return "";
-        for (String q : order) {
-            String fid = qm.get(q);
-            if (fid != null && !fid.isEmpty()) return fid;
-        }
-        return "";
-    }
-
-    static JSONObject deleteFiles(Context ctx, JSONArray ids) throws Exception {
-        JSONObject idx = loadIndex(ctx);
-        if (idx == null) throw new RuntimeException("还没有扫描结果，请先扫描");
-        String idxRoot = idx.optString("root", "");
-        if (!isAllowedRoot(idxRoot)) throw new RuntimeException("索引缓存根目录不合法，请重新扫描");
+    static JSONObject deleteFiles(Context ctx, JSONArray ids, boolean skipShared, String scope, String scopeId) throws Exception {
+        String idxRoot = CacheStore.getRoot(ctx);
+        if (idxRoot.isEmpty()) throw new RuntimeException("还没有扫描结果，请先扫描");
         String curRoot = activeRoot();
         boolean rootMatch = curRoot.equals(idxRoot) || (QQ_MEDIA.equals(curRoot) && QQ_MEDIA_ALT.equals(idxRoot));
         if (!rootMatch) throw new RuntimeException("扫描结果与当前缓存目录不一致，请重新扫描");
-        JSONObject files = idx.optJSONObject("files");
-        if (files == null || ids == null || ids.length() == 0) throw new RuntimeException("没有选择缓存");
+        if (ids == null || ids.length() == 0) throw new RuntimeException("没有选择缓存");
+
+        Map<String, Object[]> targets = CacheStore.collectDeleteTargets(ctx, ids, skipShared, scope, scopeId);
+        if (targets.isEmpty()) throw new RuntimeException("没有可清理的未锁定缓存");
 
         File work = workDir(ctx); work.mkdirs();
         File listFile = new File(work, "delete-list.txt");
-        Map<String, Long> sizeByPath = new HashMap<String, Long>();
-        Map<String, String> idByPath = new HashMap<String, String>();
         StringBuilder list = new StringBuilder();
-        Set<String> uniqPaths = new HashSet<String>();
-        for (int i = 0; i < ids.length(); i++) {
-            String fid = ids.optString(i, "");
-            JSONObject fo = files.optJSONObject(fid);
-            if (fo == null) continue;
-            String p = filePath(idxRoot, fo);
-            if (p.isEmpty() || p.indexOf('\n') >= 0 || p.indexOf('\0') >= 0) continue;
-            if (!p.startsWith(idxRoot + "/")) continue;
-            if (p.contains("/../") || p.endsWith("/..")) continue;
-            if (uniqPaths.add(p)) {
-                list.append(p).append('\n');
-                sizeByPath.put(p, fo.optLong("size", 0));
-                idByPath.put(p, fid);
-            }
-        }
-        if (uniqPaths.isEmpty()) throw new RuntimeException("选择的缓存已不在当前扫描结果中，请重新扫描");
+        for (String p : targets.keySet()) list.append(p).append('\n');
         writeText(listFile, list.toString());
         File sh = new File(work, "delete.sh");
         String script = "#!/system/bin/sh\n"
@@ -1231,33 +1087,27 @@ final class CacheScanner {
         for (String line : out.split("\n")) {
             if (line.startsWith("RM\t")) {
                 String p = line.substring(3);
-                Long sz = sizeByPath.get(p);
-                if (sz != null) removedBytes += sz;
-                String fid = idByPath.get(p);
-                if (fid != null) removedIds.add(fid);
+                Object[] info = targets.get(p);
+                if (info != null) { removedIds.add((String) info[0]); removedBytes += (Long) info[1]; }
                 removed++;
             } else if (line.startsWith("GONE\t")) {
                 String p = line.substring(5);
-                String fid = idByPath.get(p);
-                if (fid != null) removedIds.add(fid);
+                Object[] info = targets.get(p);
+                if (info != null) removedIds.add((String) info[0]);
             }
         }
         if (!out.contains("DELETE_DONE")) throw new RuntimeException("删除脚本未正常结束: " + out.trim());
 
         clearPreviewCache();
         clearPreviewVideo(ctx);
-        if (!removedIds.isEmpty()) {
-            pruneIndex(idx, removedIds);
-            writeText(indexFile(ctx), idx.toString());
-            INDEX = idx;
-        }
+        if (!removedIds.isEmpty()) CacheStore.pruneDeleted(ctx, removedIds);
 
         JSONObject o = new JSONObject();
         o.put("ok", true);
-        o.put("requested", uniqPaths.size());
+        o.put("requested", targets.size());
         o.put("deleted", removed);
         o.put("bytes", removedBytes);
-        o.put("index", idx);
+        o.put("summary", CacheStore.getSummary(ctx));
         return o;
     }
 }
