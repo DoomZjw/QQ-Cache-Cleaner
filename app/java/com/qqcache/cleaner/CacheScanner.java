@@ -801,7 +801,9 @@ final class CacheScanner {
                         imgKeyToMd5.put("raw/" + CacheName.cacheName("chatraw", up), m);
                         imgKeyToMd5.put("img/" + CacheName.cacheName("chatimg", up), m);
                         imgKeyToMd5.put("thumb/" + CacheName.cacheName("chatthumb", up), m);
+                        imgKeyToMd5.put("raw/" + CacheName.cacheName("chatraw", m), m);
                         imgKeyToMd5.put("img/" + CacheName.cacheName("chatimg", m), m);
+                        imgKeyToMd5.put("thumb/" + CacheName.cacheName("chatthumb", m), m);
                     }
                     list.add(cr.id);
                 }

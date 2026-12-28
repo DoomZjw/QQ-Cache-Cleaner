@@ -133,6 +133,28 @@ public final class MainActivity extends Activity {
                 } catch (Exception e) { Toast.makeText(MainActivity.this, "无法打开保存对话框", Toast.LENGTH_SHORT).show(); }
             });
         }
+        @JavascriptInterface public void openUrl(final String url) {
+            if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) return;
+            runOnUiThread(() -> {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
+                catch (Exception e) { Toast.makeText(MainActivity.this, "无法打开链接", Toast.LENGTH_SHORT).show(); }
+            });
+        }
+        @JavascriptInterface public void installUpdateApk() {
+            runOnUiThread(() -> {
+                try {
+                    java.io.File apk = AppUpdater.updateApkFile(MainActivity.this);
+                    if (!apk.isFile()) { Toast.makeText(MainActivity.this, "安装包未就绪", Toast.LENGTH_SHORT).show(); return; }
+                    Uri uri = Uri.parse("content://" + VideoProvider.AUTHORITY + "/update.apk");
+                    Intent i = new Intent(Intent.ACTION_VIEW);
+                    i.setDataAndType(uri, "application/vnd.android.package-archive");
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "无法拉起安装器: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
         @JavascriptInterface public void openExternalVideo(final String fileId) {
             new Thread(() -> {
                 try {

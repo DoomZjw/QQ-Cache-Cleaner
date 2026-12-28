@@ -52,7 +52,9 @@ const state = {
   scanning: false, polling: false, deleting: false, delPolling: false, preparingDel: false,
   status: null, scanError: '',
   previewIds: [], previewIdx: -1, previewOpen: false, dialogOpen: false,
-  dialogPayload: null,
+  dialogPayload: null, dialogMode: '',
+  appInfo: { version: '1.4.0', author: 'DoomZjw', authorUrl: 'https://github.com/DoomZjw', repo: 'DoomZjw/QQ-Cache-Cleaner', repoUrl: 'https://github.com/DoomZjw/QQ-Cache-Cleaner' },
+  updateInfo: null, checkingUpdate: false, downloadingUpdate: false, updateDlStatus: null,
   dark: false, debugLog: false, debugSummary: '', afterScanToast: '', toastTimer: null,
 };
 
@@ -1331,7 +1333,43 @@ function updateDebugIndicator() {
   const dot = $('#debug-dot');
   if (dot) dot.classList.toggle('hidden', !state.debugLog);
 }
+
+function openExternalLink(url) {
+  if (!url) return;
+  if (window.QQCacheBridge && window.QQCacheBridge.openUrl) window.QQCacheBridge.openUrl(url);
+  else window.open(url, '_blank', 'noopener');
+}
+
+function openSettingsDialog() {
+  state.dialogMode = 'settings';
+  state.dialogOpen = true;
+  renderSettingsDialog();
+  $('#dialog').classList.remove('hidden');
+  document.body.classList.add('modal-open');
+}
+
+function renderSettingsDialog() {
+  const ver = (state.appInfo && state.appInfo.version) ? `v${state.appInfo.version}` : '';
+  $('#dialog-box').innerHTML = `<h3>设置</h3>
+    <div class="set-list">
+      <div class="set-row">
+        <div class="set-row-main"><b>深色模式</b><small>切换浅色 / 深色界面外观</small></div>
+        <button id="set-theme-sw" class="switch ${state.dark ? 'on' : ''}" type="button" role="switch" aria-checked="${state.dark ? 'true' : 'false'}"></button>
+      </div>
+      <button class="set-row" id="set-open-debug" type="button">
+        <div class="set-row-main"><b>调试与诊断日志</b><small>开关详细日志、采集空间与导出脱敏包</small></div>
+        <span class="set-row-end">${state.debugLog ? '<span class="pill-tag">已开启</span>' : '<span>未开启</span>'}${ICON_CHEVRON.replace('width="18"', 'width="16" style="transform:rotate(-90deg)"')}</span>
+      </button>
+      <button class="set-row" id="set-open-about" type="button">
+        <div class="set-row-main"><b>关于群清</b><small>项目简介、检查新版本与开源仓库</small></div>
+        <span class="set-row-end"><span>${esc(ver)}</span>${ICON_CHEVRON.replace('width="18"', 'width="16" style="transform:rotate(-90deg)"')}</span>
+      </button>
+    </div>
+    <div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">关闭</button></div>`;
+}
+
 async function openDebugDialog() {
+  state.dialogMode = 'debug';
   $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>正在读取诊断信息…</p>`;
   state.dialogOpen = true;
   $('#dialog').classList.remove('hidden');
@@ -1341,7 +1379,7 @@ async function openDebugDialog() {
     state.debugLog = !!r.enabled; state.debugSummary = r.summary || '';
     updateDebugIndicator(); renderDebugDialog(false);
   } catch (e) {
-    $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>读取失败：${esc(e.message || e)}</p><div class="dialog-actions"><button class="btn ghost" id="dialog-cancel">关闭</button></div>`;
+    $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3><p>读取失败：${esc(e.message || e)}</p><div class="dialog-actions"><button class="btn ghost" id="back-to-settings">返回设置</button><button class="btn ghost" id="dialog-cancel">关闭</button></div>`;
   }
 }
 function renderDebugDialog(probing) {
@@ -1361,8 +1399,131 @@ function renderDebugDialog(probing) {
     <pre class="debug-pre" id="debug-pre">${esc(sum)}</pre>
     <div class="dialog-actions">
       <button class="text-btn" id="debug-clear-btn" style="margin-right:auto">清空历史日志</button>
+      <button class="btn ghost" id="back-to-settings">返回</button>
       <button class="btn ghost" id="dialog-cancel">关闭</button>
     </div>`;
+}
+
+function openAboutDialog() {
+  state.dialogMode = 'about';
+  state.dialogOpen = true;
+  renderAboutDialog();
+  $('#dialog').classList.remove('hidden');
+  document.body.classList.add('modal-open');
+}
+
+function renderAboutDialog() {
+  const info = state.appInfo || {};
+  const ver = info.version || '1.4.0';
+  const u = state.updateInfo;
+  const dl = state.updateDlStatus;
+  let updHtml = '';
+  if (state.checkingUpdate) {
+    updHtml = `<div class="about-upd-res">正在连接 GitHub 检查最新版本…</div>`;
+  } else if (u) {
+    if (!u.ok) {
+      updHtml = `<div class="about-upd-res">检查失败：${esc(u.error || '网络异常')}（可点击下方仓库直达查看 Releases）</div>`;
+    } else if (!u.hasUpdate) {
+      updHtml = `<div class="about-upd-res"><b>当前已是最新版本</b>（v${esc(u.latestVersion || ver)}）</div>`;
+    } else {
+      const sz = u.assetSize ? ` · ${fmtBytes(u.assetSize)}` : '';
+      let dlPart = '';
+      if (state.downloadingUpdate && dl) {
+        const pct = dl.total > 0 ? Math.min(100, Math.round((dl.done / dl.total) * 100)) : 0;
+        const indet = !dl.total;
+        dlPart = `<div class="del-prog-bar ${indet ? 'indet' : ''}" style="margin:8px 0 6px"><div class="del-prog-fill" style="${indet ? '' : 'width:' + pct + '%'}"></div></div>
+          <div class="del-prog-meta"><span>${esc(dl.phase || '正在下载…')}</span><span>${dl.total ? `${fmtBytes(dl.done)} / ${fmtBytes(dl.total)} (${pct}%)` : fmtBytes(dl.done || 0)}</span></div>`;
+      } else if (dl && dl.error) {
+        dlPart = `<div style="color:var(--danger);margin-top:6px">下载失败：${esc(dl.error)}</div>`;
+      }
+      const canInAppDl = !!(u.downloadUrl && window.QQCacheBridge && window.QQCacheBridge.installUpdateApk);
+      const installReady = !!(dl && dl.ready && !state.downloadingUpdate);
+      updHtml = `<div class="about-upd-res">
+        <b>发现新版本 v${esc(u.latestVersion)}</b><span>${esc(sz)}</span>
+        ${u.notes ? `<div class="about-upd-notes">${esc(u.notes)}</div>` : ''}
+        ${dlPart}
+        <div class="about-upd-btns">
+          ${canInAppDl ? `<button class="btn filled small" id="about-dl-btn" ${state.downloadingUpdate ? 'disabled' : ''}>${state.downloadingUpdate ? '下载中…' : (installReady ? '立即安装' : '下载并安装')}</button>` : ''}
+          <button class="btn ghost small" id="about-release-btn">浏览器打开</button>
+        </div>
+      </div>`;
+    }
+  }
+  $('#dialog-box').innerHTML = `<div class="about-hero">
+      <span class="app-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 10v6M14 10v6"/></svg>
+      </span>
+      <div class="about-hero-text"><h3>群清 (QQCache)</h3><span>v${esc(ver)}</span></div>
+    </div>
+    <p class="about-desc">一款面向大体积手机 QQ 的本地媒体缓存清理工具。将动辄几十 GB 的 QQ 图片与视频缓存按聊天、月份、体积和画质拆开预览，配合逐页全选与跨群共享锁定保护，把「删什么、留什么」的选择权交给你。扫描只读本地数据，不修改 QQ 聊天记录与数据库。</p>
+    <div class="about-box">
+      <div class="about-ver-row">
+        <div><b>版本更新</b><small>当前版本 v${esc(ver)}</small></div>
+        <button class="btn ghost small" id="about-check-btn" ${state.checkingUpdate || state.downloadingUpdate ? 'disabled' : ''}>${state.checkingUpdate ? '检查中…' : '检查新版本'}</button>
+      </div>
+      ${updHtml}
+    </div>
+    <div class="about-links">
+      <button class="about-link-row" id="about-author-btn" type="button"><span>作者</span><b>${esc(info.author || 'DoomZjw')} ↗</b></button>
+      <button class="about-link-row" id="about-repo-btn" type="button"><span>开源仓库</span><b>${esc(info.repo || 'DoomZjw/QQ-Cache-Cleaner')} ↗</b></button>
+    </div>
+    <div class="dialog-actions">
+      <button class="btn ghost" id="back-to-settings">返回</button>
+      <button class="btn ghost" id="dialog-cancel">关闭</button>
+    </div>`;
+}
+
+async function checkForUpdate() {
+  if (state.checkingUpdate) return;
+  state.checkingUpdate = true;
+  state.updateDlStatus = null;
+  if (state.dialogOpen && state.dialogMode === 'about') renderAboutDialog();
+  try {
+    state.updateInfo = await apiGet('/api/check-update');
+  } catch (e) {
+    state.updateInfo = { ok: false, error: e.message || String(e) };
+  } finally {
+    state.checkingUpdate = false;
+    if (state.dialogOpen && state.dialogMode === 'about') renderAboutDialog();
+  }
+}
+
+async function startUpdateDownload() {
+  const u = state.updateInfo;
+  if (!u || !u.downloadUrl || state.downloadingUpdate) return;
+  if (state.updateDlStatus && state.updateDlStatus.ready) {
+    if (window.QQCacheBridge && window.QQCacheBridge.installUpdateApk) window.QQCacheBridge.installUpdateApk();
+    return;
+  }
+  state.downloadingUpdate = true;
+  state.updateDlStatus = { running: true, done: 0, total: u.assetSize || 0, phase: '正在启动下载…' };
+  if (state.dialogOpen && state.dialogMode === 'about') renderAboutDialog();
+  try {
+    const r = await apiPost('/api/download-update', { url: u.downloadUrl });
+    if (!r || !r.ok) throw new Error((r && r.error) || '无法开始下载');
+    for (let i = 0; i < 1800; i++) {
+      await sleep(250);
+      const st = await apiGet('/api/update-status').catch(() => null);
+      if (!st) continue;
+      state.updateDlStatus = st;
+      if (state.dialogOpen && state.dialogMode === 'about') renderAboutDialog();
+      if (!st.running) {
+        state.downloadingUpdate = false;
+        if (state.dialogOpen && state.dialogMode === 'about') renderAboutDialog();
+        if (st.error) { toast('下载失败：' + st.error, 3400); return; }
+        if (st.ready) {
+          toast('下载完成，正在拉起系统安装器…', 2600);
+          if (window.QQCacheBridge && window.QQCacheBridge.installUpdateApk) window.QQCacheBridge.installUpdateApk();
+        }
+        return;
+      }
+    }
+  } catch (e) {
+    state.downloadingUpdate = false;
+    state.updateDlStatus = { error: e.message || String(e) };
+    if (state.dialogOpen && state.dialogMode === 'about') renderAboutDialog();
+    toast('下载失败：' + (e.message || e), 3200);
+  }
 }
 function openAccountDialog() {
   const accs = (state.summary && Array.isArray(state.summary.accounts)) ? state.summary.accounts : [];
@@ -1381,7 +1542,7 @@ function openAccountDialog() {
 function closeDialog(force) {
   if (state.deleting && !force) return;
   if (!state.dialogOpen && $('#dialog').classList.contains('hidden')) return;
-  state.dialogOpen = false; state.dialogPayload = null;
+  state.dialogOpen = false; state.dialogPayload = null; state.dialogMode = '';
   $('#dialog').classList.add('hidden');
   if (!state.previewOpen) document.body.classList.remove('modal-open');
 }
@@ -1447,8 +1608,7 @@ async function pollDelete() {
 
 /* ---------- events ---------- */
 function bindEvents() {
-  $('#debug-btn').addEventListener('click', openDebugDialog);
-  $('#theme-btn').addEventListener('click', () => { const dark = !state.dark; LS.set('dark', dark); applyTheme(dark); });
+  $('#settings-btn').addEventListener('click', openSettingsDialog);
   $('#scan-btn').addEventListener('click', () => { if (!state.scanning) startScan(); });
   $('#hero-scan-btn').addEventListener('click', () => { if (!state.scanning) startScan(); });
   $('#hero-fast-btn').addEventListener('click', () => { if (!state.scanning) startScan('', true); });
@@ -1537,6 +1697,21 @@ function bindEvents() {
     if (state.deleting) return;
     if (e.target === $('#dialog') || e.target.closest('#dialog-cancel')) { closeDialog(); return; }
     if (e.target.closest('#dialog-confirm')) { confirmDelete(); return; }
+    if (e.target.closest('#back-to-settings')) { openSettingsDialog(); return; }
+    if (e.target.closest('#set-theme-sw')) {
+      const dark = !state.dark; LS.set('dark', dark); applyTheme(dark);
+      renderSettingsDialog(); return;
+    }
+    if (e.target.closest('#set-open-debug')) { openDebugDialog(); return; }
+    if (e.target.closest('#set-open-about')) { openAboutDialog(); return; }
+    if (e.target.closest('#about-check-btn')) { checkForUpdate(); return; }
+    if (e.target.closest('#about-dl-btn')) { startUpdateDownload(); return; }
+    if (e.target.closest('#about-release-btn')) {
+      const url = (state.updateInfo && (state.updateInfo.htmlUrl || state.updateInfo.downloadUrl)) || (state.appInfo.repoUrl + '/releases');
+      openExternalLink(url); return;
+    }
+    if (e.target.closest('#about-author-btn')) { openExternalLink(state.appInfo.authorUrl || 'https://github.com/DoomZjw'); return; }
+    if (e.target.closest('#about-repo-btn')) { openExternalLink(state.appInfo.repoUrl || 'https://github.com/DoomZjw/QQ-Cache-Cleaner'); return; }
     if (e.target.closest('#debug-toggle-sw')) {
       try {
         const r = await apiPost('/api/debug', { enabled: !state.debugLog });
@@ -1637,7 +1812,10 @@ function bindEvents() {
 window.qqcacheBack = function () {
   if (state.deleting) return true;
   if (state.previewOpen) { closePreview(); return true; }
-  if (state.dialogOpen) { closeDialog(); return true; }
+  if (state.dialogOpen) {
+    if (state.dialogMode === 'debug' || state.dialogMode === 'about') { openSettingsDialog(); return true; }
+    closeDialog(); return true;
+  }
   if (state.view === 'detail') { goHome(); return true; }
   if (state.batchMode) { state.batchMode = false; state.selectedChats.clear(); renderHome(); return true; }
   return false;
@@ -1649,6 +1827,7 @@ async function boot() {
   bindEvents();
   let st = null, sum = null;
   try { st = await apiGet('/api/status'); } catch (e) {}
+  apiGet('/api/app-info').then((info) => { if (info && info.ok) state.appInfo = info; }).catch(() => {});
   if (st) { state.debugLog = !!st.debugLog; updateDebugIndicator(); }
   window.addEventListener('error', (ev) => {
     if (!state.debugLog) return;
