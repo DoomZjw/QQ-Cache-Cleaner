@@ -5,3 +5,4 @@ app/*.keystore
 .DS_Store
 .idea/
 *.iml
+AGENTS.md
