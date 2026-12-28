@@ -1,20 +1,27 @@
-# 测试与验证记录
+# 测试与验证记录（群清 / QQCache）
 
-环境：Android 16 (SDK 36) / QQ 9.3.5 / SukiSU root；本机 JDK 17 + Android SDK build-tools 36.0.0 + android-29。
+## 验证环境
 
-## v1.1.0 验证记录
+- Android 13–16（SDK 33–36）/ QQ 9.3.x / root（含 4 GB+ 超大聊天数据库实测）
+- 本地构建：JDK 17 + Android SDK `android-29` + `build-tools 36.0.0` + `aapt` + `apksigner`
+- 删除逻辑测试统一使用隐藏测试根 `--es cacheRoot /data/local/tmp/qqcache-test`，严禁拿真实 QQ 缓存做破坏性回归
 
-- **构建与静态检查**：
-  - `node --check app/assets/web/app.js` 通过。
-  - 静态检查校验 `app.js` 引用的全部 64 个 DOM ID 均在 `index.html`/动态模板中存在，CSS 花括号匹配通过（`STATIC_WEB_CHECK_PASS`）。
-  - `ANDROID_SDK=/opt/android-sdk bash app/build.sh` 编译打包签名成功，产物 `app/build/qqcache.apk`（~74.7 KB，`versionCode=2`，`versionName=1.1.0`）。
-- **JVM 单元测试（`JVM_UNIT_TESTS_PASS`）**：
-  - 多账号识别：构造新旧两个账号的 `nt_msg.db` / `nt_msg.db-wal`，验证 `CacheScanner.findAllIdentities` 按最近修改时间自动选中活跃账号，且 `selectIdentity` 支持显式切换。
-  - 缓存归属与元数据：构造群聊（含嵌套合并转发内嵌图片与小写 MD5 收藏表情、原图/压缩图/缩略图、视频与封面）、私聊共享图片与未归属文件，验证 7 个缓存均按规则归类，`origName` 元数据保留，列表预览指向 `thumb`、灯箱 `fullPreview` 指向 `img`。
-  - 原地删除更新（`CacheScanner.pruneIndex`）：删除 `thumb`、`img` 与未归属文件后，验证 `totalFiles` 准确更新、空分类自动移除，且幸存 `raw` 原图的 `preview` 指针自动修复为自身（无悬空指针）。
+## 版本验证摘要
 
-## v1.0.0 真机基线验证
+- **v1.4.2**
+  - 补齐 `debugEnabled` 对 `last-diag.txt` 落盘门控、512 KB 日志滚动按 UTF-8 行边界截断、导出诊断 zip 全文 `u_***` UID 脱敏、JVM 堆内存统计与导出并发防重入。
+  - 公开仓库全历史隐私审计与镜像克隆复核 0 泄漏。
+- **v1.4.1**
+  - 4 线程并行 512 KB 分块 `SqlCipherDecrypt`（实测 92+ MB/s）、零分配快速 Protobuf 扫描器（50 万文本行 ~13 ms）、`find -printf` / `xargs -0 stat` 高速清单扫描、3 进程常驻 `RootReader` 预览池与异步后置诊断。
+- **v1.4.0**
+  - 顶栏统一「设置」入口集成深色模式、调试诊断与「关于群清 / 应用内检查与下载更新」；补齐 QQ 9.3.x 小写 MD5 `CacheName` 缓存归属匹配。
+- **v1.3.0 – v1.3.3**
+  - SQLite 流式索引（`CacheStore`）替代全量内存 JSON，支持十万级缓存文件；持久化锁定保护（`locked.txt`）与明细页一键「全部锁定 / 取消全锁」（跨群共享同步）；O(1) 增量勾选/锁定 DOM 更新；异步分批 `rm -f` 删除与实时进度弹窗；`VideoProvider` 外部播放器（兼容 H.265/HEVC）；修复 Android `execSQL("PRAGMA...")` 崩溃与坏页容错 `rowid` 扫描；低空间直扫模式兜底。
+- **v1.0.0 – v1.2.2**
+  - 多账号活跃 DB 识别与切换、群聊/私聊/临时会话/讨论组/我的电脑与嵌套转发归属解析、快捷专清、「仅选已显」逐页联动全选、确认弹窗「跳过共享文件」与原地刷新。
 
-- 真机真实扫描（QQ 9.3.5 / Android 16，只读）：共 5269 个缓存 / 1.79 GB，约 0.5–0.7 秒；分类与聊天名称/私聊号正确。
-- 隐藏测试根 `/data/local/tmp/qqcache-test`（`--es cacheRoot`）完整删除链路验证通过，`find` 确认仅删除勾选目标。
-- 真实 QQ 缓存不做删除测试，删除逻辑仅在测试根与 JVM 单元测试验证。
+## 常规回归项
+
+- 前端：`node --check app/assets/web/app.js`、CSS 括号平衡检查
+- 构建与签名：`ANDROID_SDK=/opt/android-sdk bash app/build.sh`、`apksigner verify`、`aapt dump badging`
+- 删除安全测试：隐藏测试根 `/data/local/tmp/qqcache-test` 校验锁定跳过、共享跳过与原地索引修剪
