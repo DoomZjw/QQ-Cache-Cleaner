@@ -72,14 +72,19 @@ final class QqParser {
         int nestedPreviewResolved = 0;
     }
 
+    private static final char[] HEX_CHARS = "0123456789abcdef".toCharArray();
+
     static String hex(byte[] b) {
-        if (b == null) return "";
-        char[] hc = "0123456789abcdef".toCharArray();
-        char[] out = new char[b.length * 2];
-        for (int i = 0; i < b.length; i++) {
-            int v = b[i] & 0xff;
-            out[i * 2] = hc[v >>> 4];
-            out[i * 2 + 1] = hc[v & 0x0f];
+        return b == null ? "" : hexSlice(b, 0, b.length);
+    }
+
+    static String hexSlice(byte[] b, int off, int len) {
+        if (b == null || len <= 0) return "";
+        char[] out = new char[len * 2];
+        for (int i = 0; i < len; i++) {
+            int v = b[off + i] & 0xff;
+            out[i * 2] = HEX_CHARS[v >>> 4];
+            out[i * 2 + 1] = HEX_CHARS[v & 0x0f];
         }
         return new String(out);
     }
@@ -239,14 +244,114 @@ final class QqParser {
         } catch (Exception ignored) {}
     }
 
-    private static void scanMsgBody(byte[] blob, byte[] fwdBlob, ChatRefs target, Result res) {
-        if (blob == null || blob.length == 0) return;
+    /** Zero-allocation protobuf fast scanner for QQ message blobs (skips ~90% text rows without allocating any objects). */
+    static void scanMsgBody(byte[] blob, byte[] fwdBlob, ChatRefs target, Result res) {
+        if (blob == null || blob.length < 16) return;
+        int i = 0, n = blob.length;
         try {
-            for (ProtoReader.Field f : ProtoReader.parse(blob)) {
-                if (f.num != 40800 || f.b == null) continue;
-                scanContent(ProtoReader.parse(f.b), fwdBlob, null, target.images, target.videos, target.pendingResids, target.pendingPreviews, res, 0);
+            while (i < n) {
+                long tag = 0; int sh = 0;
+                while (i < n) {
+                    int b = blob[i++] & 0xff;
+                    tag |= (long) (b & 0x7f) << sh;
+                    if ((b & 0x80) == 0) break;
+                    sh += 7; if (sh > 63) return;
+                }
+                int num = (int) (tag >>> 3), wire = (int) (tag & 7);
+                if (num <= 0) return;
+                if (wire == 0) {
+                    while (i < n && (blob[i++] & 0x80) != 0) {}
+                } else if (wire == 1) {
+                    i += 8;
+                } else if (wire == 5) {
+                    i += 4;
+                } else if (wire == 2) {
+                    long flen = 0; sh = 0;
+                    while (i < n) {
+                        int b = blob[i++] & 0xff;
+                        flen |= (long) (b & 0x7f) << sh;
+                        if ((b & 0x80) == 0) break;
+                        sh += 7; if (sh > 35) return;
+                    }
+                    int len = (int) flen;
+                    if (len < 0 || i + len > n) return;
+                    if (num == 40800 && len >= 12) {
+                        scanContentSlice(blob, i, i + len, fwdBlob, target, res);
+                    }
+                    i += len;
+                } else {
+                    return;
+                }
             }
         } catch (Exception ignored) {}
+    }
+
+    private static void scanContentSlice(byte[] buf, int start, int end, byte[] fwdBlob, ChatRefs target, Result res) {
+        long ct = -1;
+        int md5Off = -1, md5Len = 0;
+        int nameOff = -1, nameLen = 0;
+        int w = 0, h = 0;
+        long dur = 0;
+        int i = start;
+        while (i < end) {
+            long tag = 0; int sh = 0;
+            while (i < end) {
+                int b = buf[i++] & 0xff;
+                tag |= (long) (b & 0x7f) << sh;
+                if ((b & 0x80) == 0) break;
+                sh += 7; if (sh > 63) return;
+            }
+            int num = (int) (tag >>> 3), wire = (int) (tag & 7);
+            if (num <= 0) return;
+            if (wire == 0) {
+                long v = 0; sh = 0;
+                while (i < end) {
+                    int b = buf[i++] & 0xff;
+                    v |= (long) (b & 0x7f) << sh;
+                    if ((b & 0x80) == 0) break;
+                    sh += 7; if (sh > 63) return;
+                }
+                if (num == 45002) {
+                    ct = v;
+                    // Fast reject plain text/system/emoji messages right away!
+                    if (ct != 2 && ct != 5 && ct != 11 && ct != 10 && ct != 16) return;
+                } else if (num == 45411) w = (int) v;
+                else if (num == 45412) h = (int) v;
+                else if (num == 45415) dur = v;
+            } else if (wire == 1) {
+                i += 8;
+            } else if (wire == 5) {
+                i += 4;
+            } else if (wire == 2) {
+                long flen = 0; sh = 0;
+                while (i < end) {
+                    int b = buf[i++] & 0xff;
+                    flen |= (long) (b & 0x7f) << sh;
+                    if ((b & 0x80) == 0) break;
+                    sh += 7; if (sh > 35) return;
+                }
+                int len = (int) flen;
+                if (len < 0 || i + len > end) return;
+                if (num == 45406 && md5Off < 0) { md5Off = i; md5Len = len; }
+                else if (num == 45402 && nameOff < 0) { nameOff = i; nameLen = len; }
+                i += len;
+            } else {
+                return;
+            }
+        }
+        if (ct == 2 || ct == 5 || ct == 11) {
+            if (md5Off >= 0 && md5Len > 0) {
+                String md5 = hexSlice(buf, md5Off, md5Len);
+                if (ct == 5) target.videos.add(md5); else target.images.add(md5);
+                if (ct != 11 && (nameLen > 0 || w > 0 || h > 0 || dur > 0)) {
+                    String orig = nameLen > 0 ? new String(buf, nameOff, nameLen, java.nio.charset.StandardCharsets.UTF_8) : "";
+                    recordMeta(res, md5, orig, w, h, ct == 5 ? dur : 0);
+                }
+            }
+        } else if (ct == 10 || ct == 16) {
+            byte[] slice = java.util.Arrays.copyOfRange(buf, start, end);
+            scanContent(ProtoReader.parse(slice), fwdBlob, null, target.images, target.videos, target.pendingResids, target.pendingPreviews, res, 0);
+        }
     }
 
     private static void scan40900Fields(List<ProtoReader.Field> outer,
@@ -387,8 +492,19 @@ final class QqParser {
 
     private static SQLiteDatabase openReadOnlySafe(File f) {
         if (f == null || !f.isFile()) return null;
-        try { return SQLiteDatabase.openDatabase(f.getPath(), null, SQLiteDatabase.OPEN_READONLY, NOOP_ERR); }
-        catch (Exception e) { return null; }
+        try {
+            SQLiteDatabase db = SQLiteDatabase.openDatabase(f.getPath(), null, SQLiteDatabase.OPEN_READONLY, NOOP_ERR);
+            execPragma(db, "PRAGMA cache_size=-16384");
+            execPragma(db, "PRAGMA mmap_size=268435456");
+            return db;
+        } catch (Exception e) { return null; }
+    }
+
+    private static void execPragma(SQLiteDatabase db, String sql) {
+        Cursor c = null;
+        try { c = db.rawQuery(sql, null); if (c != null) c.moveToFirst(); }
+        catch (Exception ignored) {}
+        finally { if (c != null) try { c.close(); } catch (Exception ignored) {} }
     }
 
     private static SQLiteDatabase openOptionalDb(File f) {
@@ -415,9 +531,9 @@ final class QqParser {
         String sql = "select rowid,"
                 + (has40021 ? "\"40021\"" : "''") + ","
                 + (has40030 ? "\"40030\"" : "''") + ","
-                + "case when \"40800\" is not null and length(\"40800\") > 8 and length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
+                + "case when \"40800\" is not null and length(\"40800\") >= 28 and length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
                 + (has40900 ? "case when \"40900\" is not null and length(\"40900\") <= 1500000 then \"40900\" else NULL end" : "NULL")
-                + " from \"" + table + "\" where rowid > ? order by rowid limit 2000";
+                + " from \"" + table + "\" where rowid > ? order by rowid limit 6000";
         Map<String, ChatRefs> map = new LinkedHashMap<String, ChatRefs>();
         long lastRowId = 0;
         long maxRowId = queryMaxRowId(nt, table);
@@ -453,10 +569,10 @@ final class QqParser {
                         } catch (Exception ignoredRow) {}
                     }
                     badStep = 2000;
-                    if ((rows % 40000) == 0 && rows > 0) {
+                    if ((rows % 60000) == 0 && rows > 0) {
                         CacheScanner.phase = "解析群聊消息 (" + (rows / 10000) + " 万行 · " + map.size() + " 群)";
                     }
-                    if (batchCount < 2000) break;
+                    if (batchCount < 6000) break;
                 } catch (Exception e) {
                     badChunks++;
                     if (badChunks <= 3) {
@@ -504,9 +620,9 @@ final class QqParser {
                 + (has40033 ? "\"40033\"" : "''") + ","
                 + (has40090 ? "\"40090\"" : "''") + ","
                 + (has40093 ? "\"40093\"" : "''") + ","
-                + "case when \"40800\" is not null and length(\"40800\") > 8 and length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
+                + "case when \"40800\" is not null and length(\"40800\") >= 28 and length(\"40800\") <= 1500000 then \"40800\" else NULL end,"
                 + (has40900 ? "case when \"40900\" is not null and length(\"40900\") <= 1500000 then \"40900\" else NULL end" : "NULL")
-                + " from \"" + table + "\" where rowid > ? order by rowid limit 2000";
+                + " from \"" + table + "\" where rowid > ? order by rowid limit 6000";
         Map<String, ChatRefs> map = new LinkedHashMap<String, ChatRefs>();
         long lastRowId = 0;
         long maxRowId = queryMaxRowId(nt, table);
@@ -567,10 +683,10 @@ final class QqParser {
                         } catch (Exception ignoredRow) {}
                     }
                     badStep = 2000;
-                    if ((rows % 40000) == 0 && rows > 0) {
+                    if ((rows % 60000) == 0 && rows > 0) {
                         CacheScanner.phase = "解析私聊消息 (" + (rows / 10000) + " 万行 · " + map.size() + " 人)";
                     }
-                    if (batchCount < 2000) break;
+                    if (batchCount < 6000) break;
                 } catch (Exception e) {
                     badChunks++;
                     if (badChunks <= 3) {

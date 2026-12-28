@@ -16,7 +16,7 @@
 
 ## 使用
 
-1. 在 [Releases](https://github.com/DoomZjw/QQ-Cache-Cleaner/releases) 下载安装 `QQCache-v1.4.0.apk`。
+1. 在 [Releases](https://github.com/DoomZjw/QQ-Cache-Cleaner/releases) 下载安装 `QQCache-v1.4.1.apk`。
 2. 打开 App，授予 root 权限（在 SukiSU / KernelSU / Magisk 中允许），首次会自动扫描；若设备登录过多账号，可点击首页账号标签切换。
 3. 从首页「快捷专清」卡片或任意聊天进入明细，按宫格/列表预览并勾选要清理的缓存（或在首页「批量管理」多选聊天）。
 4. 点底部「清理所选」，确认释放体积（可选择跳过共享文件）后即可定向清理。

@@ -224,6 +224,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         CacheScanner.clearPreviewVideo(this);
+        CacheScanner.closeRootReaders();
         CacheStore.closeDb();
         if (server != null) server.stop();
         super.onDestroy();

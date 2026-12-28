@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteStatement;
 import android.os.Process;
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -13,6 +14,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
@@ -28,6 +30,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -69,12 +72,84 @@ final class CacheScanner {
     private static final Pattern BEACON_PAIR_RE = Pattern.compile("\"home_uin\"\\s*:\\s*\"([0-9]{5,12})\"[^\\}]{0,120}\"uid\"\\s*:\\s*\"(u_[A-Za-z0-9_-]{18,32})\"");
     private static final Pattern UIN_UID_HASH_RE = Pattern.compile("([0-9]{5,12})###(u_[A-Za-z0-9_-]{18,32})");
 
-    private static final Semaphore PREVIEW_SEM = new Semaphore(4);
-    private static final long PREVIEW_CACHE_MAX_BYTES = 18L * 1024 * 1024;
+    private static final Semaphore PREVIEW_SEM = new Semaphore(6);
+    private static final long PREVIEW_CACHE_MAX_BYTES = 24L * 1024 * 1024;
     private static final int PREVIEW_CACHE_MAX_ITEM = 4 * 1024 * 1024;
-    private static final LinkedHashMap<String, byte[]> PREVIEW_CACHE = new LinkedHashMap<String, byte[]>(64, 0.75f, true);
+    private static final LinkedHashMap<String, byte[]> PREVIEW_CACHE = new LinkedHashMap<String, byte[]>(96, 0.75f, true);
     private static long previewCacheBytes = 0;
     private static volatile String previewVideoSrc = "";
+    private static final int ROOT_READER_POOL_SIZE = 3;
+    private static final ArrayBlockingQueue<RootReader> ROOT_READERS = new ArrayBlockingQueue<RootReader>(ROOT_READER_POOL_SIZE);
+
+    /** Persistent root helper process using exact byte-length framing to avoid per-thumbnail `su` spawn latency. */
+    private static final class RootReader {
+        private static final String LOOP_CMD =
+                "while IFS= read -r p; do "
+                + "if [ -f \"$p\" ]; then "
+                + "sz=$(stat -c %s -- \"$p\" 2>/dev/null || echo -1); "
+                + "case \"$sz\" in ''|*[!0-9]*) echo ERR;; *) "
+                + "if [ \"$sz\" -gt 0 ] && [ \"$sz\" -le 67108864 ]; then printf 'OK %s\\n' \"$sz\"; cat -- \"$p\" 2>/dev/null; else echo ERR; fi;; esac; "
+                + "else echo ERR; fi; "
+                + "done";
+        final java.lang.Process proc;
+        final OutputStream stdin;
+        final BufferedInputStream stdout;
+        volatile boolean alive = true;
+
+        RootReader() throws Exception {
+            this.proc = startRootCmd(LOOP_CMD);
+            this.stdin = proc.getOutputStream();
+            this.stdout = new BufferedInputStream(proc.getInputStream(), 65536);
+            Thread errDrain = new Thread(() -> {
+                try (InputStream e = proc.getErrorStream()) {
+                    byte[] b = new byte[512]; while (e.read(b) > 0) {}
+                } catch (Exception ignored) {}
+            }, "qqcache-rr-err");
+            errDrain.setDaemon(true); errDrain.start();
+        }
+
+        byte[] read(String path) throws Exception {
+            if (!alive || path == null || path.indexOf('\n') >= 0 || path.indexOf('\r') >= 0) return null;
+            stdin.write((path + "\n").getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+            String hdr = readLineAscii(stdout);
+            if (hdr == null) { close(); return null; }
+            if (!hdr.startsWith("OK ")) return new byte[0]; // missing or unreadable
+            int sz = Integer.parseInt(hdr.substring(3).trim());
+            if (sz <= 0 || sz > 64 * 1024 * 1024) { close(); return null; }
+            byte[] buf = new byte[sz];
+            int got = 0;
+            while (got < sz) {
+                int n = stdout.read(buf, got, sz - got);
+                if (n < 0) { close(); return null; }
+                got += n;
+            }
+            return buf;
+        }
+
+        void close() {
+            alive = false;
+            try { stdin.close(); } catch (Exception ignored) {}
+            try { stdout.close(); } catch (Exception ignored) {}
+            try { proc.destroy(); } catch (Exception ignored) {}
+        }
+    }
+
+    private static String readLineAscii(InputStream in) throws Exception {
+        StringBuilder sb = new StringBuilder(32);
+        int c;
+        while ((c = in.read()) >= 0) {
+            if (c == '\n') return sb.toString();
+            if (c != '\r') sb.append((char) c);
+            if (sb.length() > 128) return null;
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    static void closeRootReaders() {
+        RootReader rr;
+        while ((rr = ROOT_READERS.poll()) != null) rr.close();
+    }
 
     static void clearPreviewCache() {
         synchronized (PREVIEW_CACHE) {
@@ -303,7 +378,7 @@ final class CacheScanner {
         }
     }
 
-    /** Read a cache file as root for preview (bounded concurrency + in-memory LRU); never writes to app storage. */
+    /** Read a cache file as root for preview (persistent root helper pool + in-memory LRU); never writes to app storage. */
     static byte[] rootReadFile(String path) throws Exception {
         synchronized (PREVIEW_CACHE) {
             byte[] hit = PREVIEW_CACHE.get(path);
@@ -315,40 +390,61 @@ final class CacheScanner {
                 byte[] hit = PREVIEW_CACHE.get(path);
                 if (hit != null) return hit;
             }
-            java.lang.Process p = startRootCmd("cat -- " + shEscape(path));
-            ByteArrayOutputStream bo = new ByteArrayOutputStream();
-            try (InputStream in = p.getInputStream()) {
-                byte[] b = new byte[32768]; int n;
-                while ((n = in.read(b)) > 0) {
-                    bo.write(b, 0, n);
-                    if (bo.size() > 64 * 1024 * 1024) { p.destroy(); throw new RuntimeException("预览文件过大"); }
+            byte[] data = null;
+            RootReader rr = ROOT_READERS.poll();
+            if (rr == null) {
+                try { rr = new RootReader(); } catch (Exception ignored) { rr = null; }
+            }
+            if (rr != null) {
+                try {
+                    byte[] r = rr.read(path);
+                    if (r != null && r.length > 0) data = r;
+                } catch (Exception ignored) {
+                    rr.close();
+                    rr = null;
+                }
+                if (rr != null && rr.alive) {
+                    if (!ROOT_READERS.offer(rr)) rr.close();
                 }
             }
-            ByteArrayOutputStream eb = new ByteArrayOutputStream();
-            try (InputStream in = p.getErrorStream()) { byte[] b = new byte[1024]; int n; while ((n = in.read(b)) > 0) eb.write(b, 0, n); }
-            int code = p.waitFor();
-            if (code == 0) {
-                byte[] data = bo.toByteArray();
-                if (data.length > 0 && data.length <= PREVIEW_CACHE_MAX_ITEM) {
-                    synchronized (PREVIEW_CACHE) {
-                        byte[] prev = PREVIEW_CACHE.put(path, data);
-                        if (prev != null) previewCacheBytes -= prev.length;
-                        previewCacheBytes += data.length;
-                        Iterator<Map.Entry<String, byte[]>> it = PREVIEW_CACHE.entrySet().iterator();
-                        while (previewCacheBytes > PREVIEW_CACHE_MAX_BYTES && it.hasNext()) {
-                            Map.Entry<String, byte[]> old = it.next();
-                            previewCacheBytes -= old.getValue().length;
-                            it.remove();
-                        }
+            if (data == null) {
+                data = rootReadFileOnce(path);
+            }
+            if (data.length > 0 && data.length <= PREVIEW_CACHE_MAX_ITEM) {
+                synchronized (PREVIEW_CACHE) {
+                    byte[] prev = PREVIEW_CACHE.put(path, data);
+                    if (prev != null) previewCacheBytes -= prev.length;
+                    previewCacheBytes += data.length;
+                    Iterator<Map.Entry<String, byte[]>> it = PREVIEW_CACHE.entrySet().iterator();
+                    while (previewCacheBytes > PREVIEW_CACHE_MAX_BYTES && it.hasNext()) {
+                        Map.Entry<String, byte[]> old = it.next();
+                        previewCacheBytes -= old.getValue().length;
+                        it.remove();
                     }
                 }
-                return data;
             }
-            String err = new String(eb.toByteArray(), StandardCharsets.UTF_8);
-            throw new RuntimeException("读取失败(" + code + "): " + (err.length() > 240 ? err.substring(0, 240) : err));
+            return data;
         } finally {
             PREVIEW_SEM.release();
         }
+    }
+
+    private static byte[] rootReadFileOnce(String path) throws Exception {
+        java.lang.Process p = startRootCmd("cat -- " + shEscape(path));
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        try (InputStream in = p.getInputStream()) {
+            byte[] b = new byte[32768]; int n;
+            while ((n = in.read(b)) > 0) {
+                bo.write(b, 0, n);
+                if (bo.size() > 64 * 1024 * 1024) { p.destroy(); throw new RuntimeException("预览文件过大"); }
+            }
+        }
+        ByteArrayOutputStream eb = new ByteArrayOutputStream();
+        try (InputStream in = p.getErrorStream()) { byte[] b = new byte[1024]; int n; while ((n = in.read(b)) > 0) eb.write(b, 0, n); }
+        int code = p.waitFor();
+        if (code == 0) return bo.toByteArray();
+        String err = new String(eb.toByteArray(), StandardCharsets.UTF_8);
+        throw new RuntimeException("读取失败(" + code + "): " + (err.length() > 240 ? err.substring(0, 240) : err));
     }
 
     static String collectDiagnostics(Context ctx) {
@@ -537,6 +633,7 @@ final class CacheScanner {
         lastError = null; LOG.clear(); T0 = System.currentTimeMillis(); phase = fastCacheOnly ? "极速直扫 QQ 缓存" : "检测 QQ 账号与存储空间";
         DEBUG_LOG = debugEnabled(ctx);
         clearPreviewCache();
+        closeRootReaders();
         clearPreviewVideo(ctx);
         File work = workDir(ctx);
         File dbDir = new File(work, "db"), uidMeta = new File(work, "uid_meta"), plain = new File(work, "plain"), scripts = new File(work, "scripts");
@@ -733,26 +830,38 @@ final class CacheScanner {
                     + (QQ_MEDIA.equals(root) ? ("if [ ! -d \"$MEDIA\" ] && [ -d " + shEscape(QQ_MEDIA_ALT) + " ]; then MEDIA=" + shEscape(QQ_MEDIA_ALT) + "; fi\n") : "")
                     + "if [ ! -d \"$MEDIA\" ]; then echo INVENTORY_MISSING; exit 0; fi\n"
                     + "echo \"INVENTORY_ROOT|$MEDIA\"\n"
+                    + "MODE=sh\n"
+                    + "if find \"$MEDIA\" -maxdepth 0 -printf '' >/dev/null 2>&1; then MODE=printf\n"
+                    + "elif printf 'a\\0' | xargs -0 -n 1 echo >/dev/null 2>&1; then MODE=xargs; fi\n"
+                    + "echo \"INVENTORY_MODE|$MODE\"\n"
                     + "for d in \"$MEDIA/chatpic/chatraw\" \"$MEDIA/chatpic/chatimg\" \"$MEDIA/chatpic/chatthumb\" \"$MEDIA/shortvideo\"; do\n"
                     + "  [ -d \"$d\" ] || continue\n"
-                    + "  find \"$d\" -type f 2>/dev/null | {\n"
-                    + "    set --\n"
-                    + "    while IFS= read -r f; do\n"
-                    + "      set -- \"$@\" \"$f\"\n"
-                    + "      if [ \"$#\" -ge 200 ]; then\n"
-                    + "        stat -c '%s|%Y|%n' -- \"$@\" 2>/dev/null\n"
-                    + "        set --\n"
-                    + "      fi\n"
-                    + "    done\n"
-                    + "    [ \"$#\" -gt 0 ] && stat -c '%s|%Y|%n' -- \"$@\" 2>/dev/null\n"
-                    + "  }\n"
+                    + "  if [ \"$MODE\" = printf ]; then\n"
+                    + "    find \"$d\" -type f -printf '%s|%T@|%p\\n' 2>/dev/null\n"
+                    + "  elif [ \"$MODE\" = xargs ]; then\n"
+                    + "    find \"$d\" -type f -print0 2>/dev/null | xargs -0 -n 400 stat -c '%s|%Y|%n' -- 2>/dev/null\n"
+                    + "  else\n"
+                    + "    find \"$d\" -type f 2>/dev/null | {\n"
+                    + "      set --\n"
+                    + "      while IFS= read -r f; do\n"
+                    + "        set -- \"$@\" \"$f\"\n"
+                    + "        if [ \"$#\" -ge 200 ]; then stat -c '%s|%Y|%n' -- \"$@\" 2>/dev/null; set --; fi\n"
+                    + "      done\n"
+                    + "      [ \"$#\" -gt 0 ] && stat -c '%s|%Y|%n' -- \"$@\" 2>/dev/null\n"
+                    + "    }\n"
+                    + "  fi\n"
                     + "done\n"
                     + "echo INVENTORY_DONE\n";
             writeText(sh2, s2);
             streamInventoryToDb(ctx, sh2, root, res, id, allIds, lowSpaceMode, lowSpaceReason, tmpDbFile);
             CacheStore.installBuiltDb(ctx, tmpDbFile);
-            if (DEBUG_LOG) collectDiagnostics(ctx);
             log("扫描完成");
+            if (DEBUG_LOG) {
+                final Context appCtx = ctx.getApplicationContext();
+                Thread dt = new Thread(() -> collectDiagnostics(appCtx), "qqcache-diag");
+                dt.setDaemon(true);
+                dt.start();
+            }
         } catch (Throwable t) {
             tmpDbFile.delete();
             lastError = t.getMessage() == null ? t.toString() : t.getMessage();
@@ -836,6 +945,7 @@ final class CacheScanner {
             SimpleDateFormat monthFmt = new SimpleDateFormat("yyyy-MM", Locale.US);
             monthFmt.setTimeZone(TimeZone.getDefault());
             Date dateBuf = new Date();
+            Map<Long, String> dayMonthCache = new HashMap<Long, String>(512);
 
             String resolvedRoot = initialRoot;
             boolean sawDone = false, sawMissing = false;
@@ -849,6 +959,10 @@ final class CacheScanner {
                     if (line.isEmpty()) continue;
                     if (line.equals("INVENTORY_MISSING")) { sawMissing = true; continue; }
                     if (line.equals("INVENTORY_DONE")) { sawDone = true; continue; }
+                    if (line.startsWith("INVENTORY_MODE|")) {
+                        dlog("目录扫描模式: " + line.substring("INVENTORY_MODE|".length()).trim());
+                        continue;
+                    }
                     if (line.startsWith("INVENTORY_ROOT|")) {
                         String rr = line.substring("INVENTORY_ROOT|".length()).trim();
                         if (isAllowedRoot(rr)) resolvedRoot = rr;
@@ -859,8 +973,12 @@ final class CacheScanner {
                     String path = line.substring(p2 + 1);
                     if (!path.startsWith(resolvedRoot + "/")) continue;
                     long size, mtime;
-                    try { size = Long.parseLong(line.substring(0, p1)); mtime = Long.parseLong(line.substring(p1 + 1, p2)); }
-                    catch (Exception e) { continue; }
+                    try {
+                        size = Long.parseLong(line.substring(0, p1));
+                        String ms = line.substring(p1 + 1, p2);
+                        int dot = ms.indexOf('.');
+                        mtime = Long.parseLong(dot > 0 ? ms.substring(0, dot) : ms);
+                    } catch (Exception e) { continue; }
                     String rel = path.substring(resolvedRoot.length() + 1);
                     String quality;
                     int slotIdx;
@@ -884,18 +1002,15 @@ final class CacheScanner {
                         if (m != null) { md5 = m; owners = md5ToImgChats.get(m); }
                     } else if (slotIdx == 3) {
                         String base = fname.endsWith(".mp4") ? fname.substring(0, fname.length() - 4) : fname;
-                        if (base.length() == 32 && base.matches("[0-9a-fA-F]{32}")) {
+                        if (base.length() == 32 && isHex32(base, 0)) {
                             md5 = base.toLowerCase(Locale.US);
                             owners = md5ToVidChats.get(md5);
                         }
                     } else if (slotIdx == 4) {
                         int us = fname.indexOf("_0.");
-                        if (us == 32) {
-                            String h = fname.substring(0, us);
-                            if (h.matches("[0-9a-fA-F]{32}")) {
-                                md5 = h.toLowerCase(Locale.US);
-                                owners = md5ToVidChats.get(md5);
-                            }
+                        if (us == 32 && isHex32(fname, 0)) {
+                            md5 = fname.substring(0, 32).toLowerCase(Locale.US);
+                            owners = md5ToVidChats.get(md5);
                         }
                     }
 
@@ -932,8 +1047,15 @@ final class CacheScanner {
                     }
 
                     String month;
-                    if (mtime > 0) { dateBuf.setTime(mtime * 1000L); month = monthFmt.format(dateBuf); }
-                    else month = "0000-00";
+                    if (mtime > 0) {
+                        Long dayKey = mtime / 86400L;
+                        month = dayMonthCache.get(dayKey);
+                        if (month == null) {
+                            dateBuf.setTime(mtime * 1000L);
+                            month = monthFmt.format(dateBuf);
+                            dayMonthCache.put(dayKey, month);
+                        }
+                    } else month = "0000-00";
                     String pv = (slotIdx == 3) ? "" : fid;
 
                     insFile.bindString(1, fid);
@@ -1051,6 +1173,15 @@ final class CacheScanner {
             try { outDb.close(); } catch (Exception ignored) {}
             if (!ok) tmpDbFile.delete();
         }
+    }
+
+    private static boolean isHex32(String s, int off) {
+        if (s == null || s.length() < off + 32) return false;
+        for (int i = off; i < off + 32; i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
     }
 
     private static void bumpChatStat(Map<String, long[]> map, String cid, long size, long mtime) {
@@ -1213,6 +1344,7 @@ final class CacheScanner {
         delBytes = removedBytes;
         delPhase = "更新本地索引…";
         clearPreviewCache();
+        closeRootReaders();
         clearPreviewVideo(ctx);
         if (!removedIds.isEmpty()) CacheStore.pruneDeleted(ctx, removedIds);
 

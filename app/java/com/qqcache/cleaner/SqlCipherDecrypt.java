@@ -1,30 +1,38 @@
 package com.qqcache.cleaner;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Streaming decryptor for QQ NT SQLCipher 4 databases (custom 1024-byte header stripped) plus optional WAL.
- * Handles >1 GiB databases cleanly by passing through SQLite's lock-byte page (0x40000000: page 262144/262145)
- * and sparse all-zero pages without triggering false HMAC mismatches.
+ * Multi-threaded streaming decryptor for QQ NT SQLCipher 4 databases (custom 1024-byte header stripped) plus WAL.
+ * Processes 512 KB chunks across worker threads with buffered I/O (constant ~4 MB RAM even for 4+ GB DBs),
+ * and handles >1 GiB databases cleanly by passing through sparse zero pages and SQLite lock-byte pages.
  */
 final class SqlCipherDecrypt {
     static final int HEADER = 1024, PAGE = 4096, IV = 16, HMAC = 20, RESERVE = 48;
-    // Standard SQLite PENDING_BYTE (0x40000000) is page 262145; with QQ's 1024-byte VFS header shift it lands on page 262144.
     static final int LOCK_PAGE_QQ = 262144;
     static final int LOCK_PAGE_STD = 262145;
+    private static final int CHUNK_PAGES = 128; // 512 KB per parallel chunk
+    private static final int MAX_IN_FLIGHT = 6; // ~3 MB max buffered in flight
 
     static String readRand(File rawFile) throws Exception {
         byte[] head = new byte[HEADER + 64];
@@ -79,6 +87,7 @@ final class SqlCipherDecrypt {
     static final class Keys {
         byte[] enc, hmac, salt;
         SecretKeySpec aesSpec;
+        SecretKeySpec hmacSpec;
         Mac hmacSha1;
         Cipher aesCipher;
         int zeroPages = 0;
@@ -94,49 +103,81 @@ final class SqlCipherDecrypt {
         for (int i = 0; i < salt.length; i++) ms[i] = (byte) (salt[i] ^ 0x3a);
         k.hmac = pbkdf2(k.enc, ms, 2, 32);
         k.aesSpec = new SecretKeySpec(k.enc, "AES");
+        k.hmacSpec = new SecretKeySpec(k.hmac, "HmacSHA1");
         k.hmacSha1 = Mac.getInstance("HmacSHA1");
-        k.hmacSha1.init(new SecretKeySpec(k.hmac, "HmacSHA1"));
+        k.hmacSha1.init(k.hmacSpec);
         k.aesCipher = Cipher.getInstance("AES/CBC/NoPadding");
         return k;
     }
 
     private static final byte[] SQLITE_HDR = "SQLite format 3\0".getBytes(StandardCharsets.US_ASCII);
 
-    private static boolean isAllZero(byte[] b) {
-        for (byte x : b) if (x != 0) return false;
+    private static boolean isAllZero(byte[] b, int off, int len) {
+        int end = off + len;
+        for (int i = off; i < end; i++) if (b[i] != 0) return false;
         return true;
     }
 
-    static void decryptPage(byte[] raw, int pgno, Keys k, byte[] outPage, byte[] pgBuf) throws Exception {
-        if (pgno > 1 && isAllZero(raw)) {
-            k.zeroPages++;
-            Arrays.fill(outPage, (byte) 0);
-            return;
+    /** Thread-local crypto primitives so worker threads share zero locks. */
+    private static final class WorkerCrypto {
+        final Cipher aes;
+        final Mac hmac;
+        final byte[] pgBuf = new byte[4];
+        WorkerCrypto(Keys k) throws Exception {
+            this.aes = Cipher.getInstance("AES/CBC/NoPadding");
+            this.hmac = Mac.getInstance("HmacSHA1");
+            this.hmac.init(k.hmacSpec);
+        }
+    }
+
+    private static final class ChunkResult {
+        final byte[] out;
+        final int len;
+        final int endPgno;
+        int zeroPages;
+        int lockBypassPages;
+        String note;
+        ChunkResult(byte[] out, int len, int endPgno) { this.out = out; this.len = len; this.endPgno = endPgno; }
+    }
+
+    private static int decryptPageRange(byte[] raw, int rawOff, int pgno, SecretKeySpec aesSpec, Cipher aes, Mac hmac,
+                                        byte[] out, int outOff, byte[] pgBuf) throws Exception {
+        if (pgno > 1 && isAllZero(raw, rawOff, PAGE)) {
+            Arrays.fill(out, outOff, outOff + PAGE, (byte) 0);
+            return 1; // zero page
         }
         int off = (pgno == 1) ? 16 : 0;
         int size = PAGE - off - RESERVE;
         pgBuf[0] = (byte) pgno; pgBuf[1] = (byte) (pgno >> 8);
         pgBuf[2] = (byte) (pgno >> 16); pgBuf[3] = (byte) (pgno >> 24);
-        k.hmacSha1.reset();
-        k.hmacSha1.update(raw, off, size + IV);
-        k.hmacSha1.update(pgBuf, 0, 4);
-        byte[] calc = k.hmacSha1.doFinal();
-        int macOff = off + size + IV;
+        hmac.reset();
+        hmac.update(raw, rawOff + off, size + IV);
+        hmac.update(pgBuf, 0, 4);
+        byte[] calc = hmac.doFinal();
+        int macOff = rawOff + off + size + IV;
         int diff = 0;
         for (int i = 0; i < HMAC; i++) diff |= (calc[i] ^ raw[macOff + i]);
         if (diff != 0) {
             if (pgno == LOCK_PAGE_QQ || pgno == LOCK_PAGE_STD) {
-                k.lockBypassPages++;
-                if (k.notes.length() < 120) k.notes.append("bypass#").append(pgno).append(' ');
-                Arrays.fill(outPage, (byte) 0);
-                return;
+                Arrays.fill(out, outOff, outOff + PAGE, (byte) 0);
+                return 2; // lock bypass
             }
             throw new SecurityException("HMAC mismatch page " + pgno);
         }
-        k.aesCipher.init(Cipher.DECRYPT_MODE, k.aesSpec, new IvParameterSpec(raw, off + size, IV));
-        Arrays.fill(outPage, (byte) 0);
-        if (pgno == 1) System.arraycopy(SQLITE_HDR, 0, outPage, 0, 16);
-        k.aesCipher.doFinal(raw, off, size, outPage, off);
+        aes.init(Cipher.DECRYPT_MODE, aesSpec, new IvParameterSpec(raw, rawOff + off + size, IV));
+        if (pgno == 1) System.arraycopy(SQLITE_HDR, 0, out, outOff, 16);
+        aes.doFinal(raw, rawOff + off, size, out, outOff + off);
+        Arrays.fill(out, outOff + PAGE - RESERVE, outOff + PAGE, (byte) 0);
+        return 0;
+    }
+
+    static void decryptPage(byte[] raw, int pgno, Keys k, byte[] outPage, byte[] pgBuf) throws Exception {
+        int r = decryptPageRange(raw, 0, pgno, k.aesSpec, k.aesCipher, k.hmacSha1, outPage, 0, pgBuf);
+        if (r == 1) k.zeroPages++;
+        else if (r == 2) {
+            k.lockBypassPages++;
+            if (k.notes.length() < 120) k.notes.append("bypass#").append(pgno).append(' ');
+        }
     }
 
     private static int readFully(InputStream in, byte[] buf, int len) throws Exception {
@@ -162,39 +203,96 @@ final class SqlCipherDecrypt {
     }
 
     static Keys decryptStream(InputStream rawIn, File outFile, KeyProvider keyProvider, ProgressListener progress) throws Exception {
+        BufferedInputStream bin = (rawIn instanceof BufferedInputStream) ? (BufferedInputStream) rawIn : new BufferedInputStream(rawIn, 256 * 1024);
         byte[] header = new byte[HEADER];
-        if (readFully(rawIn, header, HEADER) < HEADER) throw new IllegalArgumentException("file too small (header)");
+        if (readFully(bin, header, HEADER) < HEADER) throw new IllegalArgumentException("file too small (header)");
         String rand = readRand(header);
         if (rand == null) throw new RuntimeException("无法读取数据库头部随机串");
         byte[] pass = keyProvider.passwordForRand(rand);
 
-        byte[] pageIn = new byte[PAGE];
+        byte[] page1 = new byte[PAGE];
         byte[] pageOut = new byte[PAGE];
         byte[] pgBuf = new byte[4];
-        if (readFully(rawIn, pageIn, PAGE) < PAGE) throw new IllegalArgumentException("file too small (page 1)");
-        byte[] salt = Arrays.copyOf(pageIn, 16);
-        Keys keys = deriveKeys(pass, salt);
+        if (readFully(bin, page1, PAGE) < PAGE) throw new IllegalArgumentException("file too small (page 1)");
+        byte[] salt = Arrays.copyOf(page1, 16);
+        final Keys keys = deriveKeys(pass, salt);
 
-        try (RandomAccessFile out = new RandomAccessFile(outFile, "rw")) {
-            out.setLength(0);
-            int pgno = 1;
-            decryptPage(pageIn, pgno, keys, pageOut, pgBuf);
-            out.write(pageOut);
+        int cores = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors()));
+        ExecutorService pool = Executors.newFixedThreadPool(cores);
+        final ThreadLocal<WorkerCrypto> tl = new ThreadLocal<WorkerCrypto>();
+        ArrayDeque<Future<ChunkResult>> queue = new ArrayDeque<Future<ChunkResult>>(MAX_IN_FLIGHT + 1);
+        long lastReported = 0;
+
+        try (BufferedOutputStream bos = new BufferedOutputStream(new FileOutputStream(outFile, false), 1024 * 1024)) {
+            decryptPage(page1, 1, keys, pageOut, pgBuf);
+            // Force rollback journal mode (1, 1) right in page 1 so we don't need an extra seek afterwards
+            pageOut[18] = 1;
+            pageOut[19] = 1;
+            bos.write(pageOut, 0, PAGE);
+
+            int nextPgno = 2;
+            final int chunkBytes = CHUNK_PAGES * PAGE;
             while (true) {
-                int got = readFully(rawIn, pageIn, PAGE);
-                if (got < PAGE) break;
-                pgno++;
-                decryptPage(pageIn, pgno, keys, pageOut, pgBuf);
-                out.write(pageOut);
-                if (progress != null && (pgno & 0x3FFF) == 0) { // every 64 MB
-                    progress.onProgress((long) pgno * PAGE);
+                final byte[] inBuf = new byte[chunkBytes];
+                int got = readFully(bin, inBuf, chunkBytes);
+                final int pages = got / PAGE;
+                if (pages <= 0) break;
+                final int startPgno = nextPgno;
+                nextPgno += pages;
+
+                queue.addLast(pool.submit(() -> {
+                    WorkerCrypto wc = tl.get();
+                    if (wc == null) { wc = new WorkerCrypto(keys); tl.set(wc); }
+                    byte[] ob = new byte[pages * PAGE];
+                    ChunkResult cr = new ChunkResult(ob, pages * PAGE, startPgno + pages - 1);
+                    for (int i = 0; i < pages; i++) {
+                        int r = decryptPageRange(inBuf, i * PAGE, startPgno + i, keys.aesSpec, wc.aes, wc.hmac, ob, i * PAGE, wc.pgBuf);
+                        if (r == 1) cr.zeroPages++;
+                        else if (r == 2) {
+                            cr.lockBypassPages++;
+                            if (cr.note == null) cr.note = "bypass#" + (startPgno + i);
+                        }
+                    }
+                    return cr;
+                }));
+
+                if (queue.size() >= MAX_IN_FLIGHT) {
+                    ChunkResult cr = unwrap(queue.removeFirst());
+                    bos.write(cr.out, 0, cr.len);
+                    keys.zeroPages += cr.zeroPages;
+                    keys.lockBypassPages += cr.lockBypassPages;
+                    if (cr.note != null && keys.notes.length() < 120) keys.notes.append(cr.note).append(' ');
+                    if (progress != null) {
+                        long done = (long) cr.endPgno * PAGE;
+                        if (done - lastReported >= 32L * 1024 * 1024) { lastReported = done; progress.onProgress(done); }
+                    }
                 }
             }
-            out.seek(18);
-            out.writeByte(1);
-            out.writeByte(1);
+            while (!queue.isEmpty()) {
+                ChunkResult cr = unwrap(queue.removeFirst());
+                bos.write(cr.out, 0, cr.len);
+                keys.zeroPages += cr.zeroPages;
+                keys.lockBypassPages += cr.lockBypassPages;
+                if (cr.note != null && keys.notes.length() < 120) keys.notes.append(cr.note).append(' ');
+                if (progress != null) {
+                    long done = (long) cr.endPgno * PAGE;
+                    if (done - lastReported >= 32L * 1024 * 1024) { lastReported = done; progress.onProgress(done); }
+                }
+            }
+            bos.flush();
+        } finally {
+            pool.shutdownNow();
         }
         return keys;
+    }
+
+    private static ChunkResult unwrap(Future<ChunkResult> f) throws Exception {
+        try { return f.get(); }
+        catch (java.util.concurrent.ExecutionException ee) {
+            Throwable c = ee.getCause();
+            if (c instanceof Exception) throw (Exception) c;
+            throw new RuntimeException(c);
+        }
     }
 
     static void applyWal(File walFile, File outFile, Keys keys) {
