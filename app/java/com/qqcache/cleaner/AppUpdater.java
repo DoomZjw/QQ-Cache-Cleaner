@@ -40,7 +40,7 @@ final class AppUpdater {
             PackageInfo pi = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
             if (pi != null && pi.versionName != null && !pi.versionName.isEmpty()) return pi.versionName;
         } catch (Exception ignored) {}
-        return "1.4.0";
+        return "1.4.2";
     }
 
     static int currentVersionCode(Context ctx) {

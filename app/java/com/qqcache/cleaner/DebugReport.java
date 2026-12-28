@@ -4,17 +4,24 @@ import android.content.Context;
 import android.content.pm.PackageInfo;
 import android.os.Build;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-/** Privacy-safe diagnostic report & zip exporter (no chat text, no DB keys, no full UIDs). */
+/** Privacy-safe diagnostic report & zip exporter (no chat text, no DB keys, UIDs redacted). */
 final class DebugReport {
+    private static final Pattern UID_RE = Pattern.compile("u_[A-Za-z0-9_-]{18,32}");
+
+    static String redact(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return UID_RE.matcher(s).replaceAll("u_***");
+    }
+
     static String buildSummary(Context ctx, boolean runProbe) {
         StringBuilder info = new StringBuilder();
         info.append("time=").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date())).append("\n");
@@ -32,6 +39,11 @@ final class DebugReport {
         File work = CacheScanner.workDir(ctx);
         info.append("storage.usable=").append(CacheScanner.fmtSize(work.getUsableSpace()))
             .append(" total=").append(CacheScanner.fmtSize(work.getTotalSpace())).append("\n");
+        Runtime rt = Runtime.getRuntime();
+        long heapUsed = rt.totalMemory() - rt.freeMemory();
+        info.append("heap.used=").append(CacheScanner.fmtSize(heapUsed))
+            .append(" total=").append(CacheScanner.fmtSize(rt.totalMemory()))
+            .append(" max=").append(CacheScanner.fmtSize(rt.maxMemory())).append("\n");
         info.append("debugLog=").append(CacheScanner.debugEnabled(ctx)).append("\n");
         if (runProbe) {
             info.append("\n").append(CacheScanner.collectDiagnostics(ctx));
@@ -43,18 +55,18 @@ final class DebugReport {
         if (lastLog != null && !lastLog.isEmpty()) {
             info.append("\n=== last-scan.log ===\n").append(lastLog);
         }
-        return info.toString();
+        return redact(info.toString());
     }
 
     static void write(Context ctx, OutputStream os) throws Exception {
         ZipOutputStream z = new ZipOutputStream(os);
         put(z, "debug-info.txt", buildSummary(ctx, true));
-        addFile(z, "last-scan.log", CacheScanner.logFile(ctx));
+        addRedactedFile(z, "last-scan.log", CacheScanner.logFile(ctx));
         File d = CacheScanner.debugDir(ctx);
-        addFile(z, "last-diag.txt", new File(d, "last-diag.txt"));
-        addFile(z, "scan-history.log", new File(d, "scan-history.log"));
-        addFile(z, "client-errors.log", new File(d, "client-errors.log"));
-        addFile(z, "crash.log", new File(d, "crash.log"));
+        addRedactedFile(z, "last-diag.txt", new File(d, "last-diag.txt"));
+        addRedactedFile(z, "scan-history.log", new File(d, "scan-history.log"));
+        addRedactedFile(z, "client-errors.log", new File(d, "client-errors.log"));
+        addRedactedFile(z, "crash.log", new File(d, "crash.log"));
         z.finish();
         z.flush();
     }
@@ -65,13 +77,10 @@ final class DebugReport {
         z.closeEntry();
     }
 
-    private static void addFile(ZipOutputStream z, String name, File src) throws Exception {
+    private static void addRedactedFile(ZipOutputStream z, String name, File src) throws Exception {
         if (src == null || !src.isFile()) return;
-        z.putNextEntry(new ZipEntry(name));
-        try (FileInputStream in = new FileInputStream(src)) {
-            byte[] buf = new byte[32768]; int n;
-            while ((n = in.read(buf)) > 0) z.write(buf, 0, n);
-        }
-        z.closeEntry();
+        String text = CacheScanner.readText(src);
+        if (text == null) return;
+        put(z, name, redact(text));
     }
 }

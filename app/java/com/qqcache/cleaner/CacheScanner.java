@@ -238,8 +238,10 @@ final class CacheScanner {
             File p = f.getParentFile(); if (p != null) p.mkdirs();
             if (f.exists() && f.length() > 512 * 1024) {
                 byte[] old = readAll(f);
-                int keep = Math.min(old.length, 256 * 1024);
-                try (FileOutputStream fo = new FileOutputStream(f, false)) { fo.write(old, old.length - keep, keep); }
+                int start = Math.max(0, old.length - 256 * 1024);
+                while (start < old.length && old[start] != '\n') start++;
+                if (start < old.length && old[start] == '\n') start++;
+                try (FileOutputStream fo = new FileOutputStream(f, false)) { fo.write(old, start, old.length - start); }
             }
             try (FileOutputStream fo = new FileOutputStream(f, true)) { fo.write(text.getBytes(StandardCharsets.UTF_8)); }
         } catch (Exception ignored) {}
@@ -490,7 +492,9 @@ final class CacheScanner {
             deleteTree(scripts);
         }
         String text = sb.toString();
-        try { writeText(new File(debugDir(ctx), "last-diag.txt"), text); } catch (Exception ignored) {}
+        if (debugEnabled(ctx)) {
+            try { writeText(new File(debugDir(ctx), "last-diag.txt"), text); } catch (Exception ignored) {}
+        }
         return text;
     }
 

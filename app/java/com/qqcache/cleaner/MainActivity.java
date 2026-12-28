@@ -123,6 +123,7 @@ public final class MainActivity extends Activity {
         }
         @JavascriptInterface public void exportDebugLog() {
             runOnUiThread(() -> {
+                if (exportingDebug) { Toast.makeText(MainActivity.this, "诊断日志正在打包中…", Toast.LENGTH_SHORT).show(); return; }
                 try {
                     Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                     i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -180,9 +181,13 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private volatile boolean exportingDebug = false;
+
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
         if (req == REQ_DEBUG && res == RESULT_OK && data != null && data.getData() != null) {
+            if (exportingDebug) { Toast.makeText(this, "诊断日志正在打包中…", Toast.LENGTH_SHORT).show(); return; }
+            exportingDebug = true;
             final Uri uri = data.getData();
             Toast.makeText(this, "正在打包诊断日志…", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
@@ -192,6 +197,8 @@ public final class MainActivity extends Activity {
                     runOnUiThread(() -> Toast.makeText(MainActivity.this, "诊断日志已导出", Toast.LENGTH_SHORT).show());
                 } catch (Exception e) {
                     runOnUiThread(() -> Toast.makeText(MainActivity.this, "导出失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                } finally {
+                    exportingDebug = false;
                 }
             }, "qqcache-debug-export").start();
         }

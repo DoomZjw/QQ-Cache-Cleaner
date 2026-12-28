@@ -1386,7 +1386,7 @@ function renderDebugDialog(probing) {
   const sum = state.debugSummary || '暂无日志，点击下方「采集环境信息」或先执行一次扫描。';
   const canExport = !!(window.QQCacheBridge && window.QQCacheBridge.exportDebugLog);
   $('#dialog-box').innerHTML = `<h3>调试与诊断日志</h3>
-    <p>仅记录版本、空间与目录占用及错误日志，不含聊天正文或密钥。</p>
+    <p>仅记录版本、空间占用与错误栈，不含聊天正文或密钥，导出时自动对 UID 脱敏。单日志上限 512 KB 自动滚动，关闭即停写。</p>
     <div class="debug-switch-row">
       <div><b>开启调试日志</b><small>扫描时自动记录详细阶段、库大小与异常堆栈</small></div>
       <button id="debug-toggle-sw" class="switch ${state.debugLog ? 'on' : ''}" type="button" role="switch" aria-checked="${state.debugLog ? 'true' : 'false'}"></button>
@@ -1414,7 +1414,7 @@ function openAboutDialog() {
 
 function renderAboutDialog() {
   const info = state.appInfo || {};
-  const ver = info.version || '1.4.0';
+  const ver = info.version || '1.4.2';
   const u = state.updateInfo;
   const dl = state.updateDlStatus;
   let updHtml = '';
